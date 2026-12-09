@@ -51,6 +51,9 @@ spec:
               value: /secrets/storage-encryption
             - name: AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE
               value: /secrets/jwt
+            {{- with .Values.auth.authelia.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /api/health

@@ -164,7 +164,10 @@ helm upgrade sus oci://ghcr.io/dev-dull/charts/sus \
 
 - **DNS** — `sus.example.com` (the app) and `auth.example.com` (the login portal) must both resolve to your ingress. `ingress.host` must be `auth.domain` or a subdomain of it so one session cookie covers both.
 - **`auth.trustedProxies`** — the source IPs the landing app accepts identity headers from. **Narrower is stronger**: pinning your ingress controller's actual pod IP(s) means nothing else in the cluster can assert an identity. The whole pod CIDR (k3s/k3d: `10.42.0.0/16`) is the pragmatic fallback when controller IPs aren't stable, but it lets any in-cluster pod act as a "trusted proxy". An empty list trusts *any* source and is for testing only.
-- **Secrets & users** — override the placeholders. Provide your own secret via `--set auth.authelia.secrets.existingSecret=<name>` (keys `session`, `storage-encryption`, `jwt`), and replace the sample `auth.authelia.users` (generate an argon2id hash with `docker run authelia/authelia:4.38 authelia crypto hash generate argon2 --password '<pw>'`).
+- **Secrets & users** — override the placeholders. Provide your own secret via `--set auth.authelia.secrets.existingSecret=<name>` (it must contain four keys: `session`, `storage-encryption`, `jwt` and `users_database.yml`, the Authelia user database, which then replaces `auth.authelia.users`), or replace the sample `auth.authelia.users` (generate an argon2id hash with `docker run authelia/authelia:4.39.28 authelia crypto hash generate argon2 --password '<pw>'`).
+- **Node clocks** — the bundled Authelia checks the clock against an NTP server at startup, and a failed check is fatal. If its pod crash-loops with `the system clock is not synchronized accurately enough with the configured NTP server`, fix time sync on the node. To skip the check instead, set `AUTHELIA_NTP_DISABLE_STARTUP_CHECK` to `"true"` through `auth.authelia.extraEnv`.
+
+**Session length** — logins last 10 hours by default. Change it with `auth.authelia.session.expiration` (hard cap) and `auth.authelia.session.inactivity` (idle timeout; keep it at or below the cap).
 
 #### Adding users
 
@@ -172,7 +175,7 @@ Users are managed in Authelia, not SUS — anyone Authelia authenticates automat
 
 ```bash
 # 1. Generate an argon2id hash
-docker run --rm authelia/authelia:4.38 authelia crypto hash generate argon2 --password 'their-password'
+docker run --rm authelia/authelia:4.39.28 authelia crypto hash generate argon2 --password 'their-password'
 
 # 2. Add the user under auth.authelia.users in your values, then:
 helm upgrade sus ./charts/sus -f your-values.yaml
