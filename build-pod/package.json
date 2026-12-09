@@ -1,0 +1,8 @@
+{
+  "name": "sus-build-pod-tools",
+  "description": "Pins the Claude Code CLI installed in the build image; the Dockerfile reads the version from here so Dependabot can bump it.",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.337"
+  }
+}
