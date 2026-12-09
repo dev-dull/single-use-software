@@ -107,3 +107,15 @@ def test_clone_or_pull_calls_never_overlap(monkeypatch):
     for t in threads:
         t.join()
     assert not overlapped
+
+
+def test_sync_now_runs_off_the_event_loop_and_never_raises(monkeypatch):
+    seen = []
+
+    def failing():
+        seen.append(threading.current_thread())
+        raise subprocess.TimeoutExpired("git", 60)
+
+    monkeypatch.setattr(repo_sync, "clone_or_pull", failing)
+    asyncio.run(repo_sync.sync_now())  # must not raise
+    assert seen and seen[0] is not threading.main_thread()

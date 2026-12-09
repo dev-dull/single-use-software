@@ -143,6 +143,20 @@ def _clone_or_pull() -> bool:
             return False
 
 
+async def sync_now() -> None:
+    """Sync immediately without blocking the event loop; never raises.
+
+    For request handlers that want the catalog refreshed before they respond.
+    A sync may have to wait for the background one to release the lock, so
+    calling ``clone_or_pull()`` directly from a handler would stall the loop.
+    """
+    try:
+        await asyncio.to_thread(clone_or_pull)
+    except Exception as exc:
+        # Type only: the exception text can carry the token-bearing remote URL.
+        logger.warning("Repo sync failed: %s", type(exc).__name__)
+
+
 def get_apps_root() -> Path:
     """Return the path to the app directories in the local clone."""
     return APPS_DIR
