@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,27 @@ from .sessions import SessionStore
 # Application & templates
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="SUS Landing Page", version="0.1.0")
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Run the background tasks for the lifetime of the app."""
+    # Repo sync — clone/pull the monorepo for the catalog.
+    from .repo_sync import start_sync_loop
+
+    tasks = [
+        asyncio.create_task(start_sync_loop()),
+        # Idle pod cleanup.
+        asyncio.create_task(start_cleanup_loop(BuildPodManager(), SessionStore())),
+    ]
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+app = FastAPI(title="SUS Landing Page", version="0.1.0", lifespan=_lifespan)
 app.include_router(analytics_router)
 app.include_router(auth_router)
 app.include_router(build_router)
@@ -74,20 +95,6 @@ class NoCacheMiddleware(BaseHTTPMiddleware):
 
 app.add_middleware(NoCacheMiddleware)
 
-
-@app.on_event("startup")
-async def _start_background_tasks() -> None:
-    """Launch background tasks when the app starts."""
-    # Repo sync — clone/pull the monorepo for the catalog.
-    from .repo_sync import start_sync_loop
-    asyncio.create_task(start_sync_loop())
-
-    # Idle pod cleanup.
-    pod_manager = BuildPodManager()
-    session_store = SessionStore()
-    asyncio.create_task(
-        start_cleanup_loop(pod_manager, session_store),
-    )
 
 _templates_dir = Path(__file__).resolve().parent / "templates"
 templates = Jinja2Templates(directory=str(_templates_dir))

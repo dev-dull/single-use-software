@@ -110,11 +110,8 @@ async def set_git_token(request: Request, git_token: str = Form(...)):
     try:
         _get_git_token_mgr().set_token(token)
         # Trigger a re-sync so the catalog updates with the new credentials.
-        try:
-            from ..repo_sync import clone_or_pull
-            clone_or_pull()
-        except Exception:
-            pass
+        from ..repo_sync import sync_now
+        await sync_now()
     except Exception:
         logger.exception("Failed to save Git token")
         status = _get_status()
@@ -139,11 +136,8 @@ async def set_repo_url(request: Request, repo_url: str = Form(...)):
         # Update the env var so repo_sync picks it up.
         os.environ["SUS_GIT_REPO_URL"] = url
         # Trigger a re-sync.
-        try:
-            from ..repo_sync import clone_or_pull
-            clone_or_pull()
-        except Exception:
-            pass
+        from ..repo_sync import sync_now
+        await sync_now()
     except Exception:
         logger.exception("Failed to save repo URL")
         status = _get_status()

@@ -319,13 +319,6 @@ class GitWorkflowManager:
         except Exception:
             logger.exception("Failed to record version for %s/%s", team, app_slug)
 
-        # Trigger a repo sync so the landing page picks up the changes.
-        try:
-            from .repo_sync import clone_or_pull
-            clone_or_pull()
-        except Exception:
-            pass
-
         logger.info(
             "Published %s/%s — proxying run to build pod %s (%s)",
             team, app_slug, pod_name, pod_ip,

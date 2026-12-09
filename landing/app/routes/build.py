@@ -158,6 +158,10 @@ async def build_publish(
         wf = _get_workflow()
         user_id = identity.id
         result = wf.publish(user_id=user_id, team=team, app_slug=app_slug)
+        if result.get("status") == "publish_requested":
+            # Sync so the landing page picks up the changes.
+            from ..repo_sync import sync_now
+            await sync_now()
         return JSONResponse(result)
     except Exception:
         logger.exception("Publish failed for %s/%s", team, app_slug)
