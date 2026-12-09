@@ -19,7 +19,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@v5
         with:
           # Pinned; keep in sync with claude-review.yaml so the helm that
           # reviews the chart is the same one that packages/publishes it.
