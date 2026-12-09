@@ -10,6 +10,20 @@ updates:
       python-minor-patch:
         update-types: [minor, patch]
 
+  - package-ecosystem: pip
+    directory: /build-pod
+    schedule:
+      interval: weekly
+    groups:
+      python-minor-patch:
+        update-types: [minor, patch]
+
+  # The Claude Code CLI version, read by build-pod/Dockerfile.
+  - package-ecosystem: npm
+    directory: /build-pod
+    schedule:
+      interval: weekly
+
   - package-ecosystem: docker
     directories:
       - /landing

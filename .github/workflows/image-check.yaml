@@ -1,0 +1,45 @@
+name: Image build check
+
+# Builds the images (without pushing) when a pull request touches what goes
+# into them, so a dependency bump can't merge without a build. The published
+# multi-arch images are built by build-images.yaml on main and on tags.
+
+on:
+  pull_request:
+    paths:
+      - 'build-pod/**'
+      - 'landing/Dockerfile'
+      - 'landing/requirements.txt'
+      - 'claude/skills/**'
+      - '.github/workflows/image-check.yaml'
+
+jobs:
+  build-pod:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build sus-build
+        run: docker build -f build-pod/Dockerfile -t sus-build:check .
+
+      - name: Check the tools run
+        run: |
+          docker run --rm --entrypoint sh sus-build:check -c \
+            'node --version && claude --version && ttyd --version && pip check'
+
+  landing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build sus-landing
+        run: docker build -f landing/Dockerfile -t sus-landing:check .
+
+      - name: Check the dependencies are consistent
+        run: |
+          docker run --rm --entrypoint sh sus-landing:check -c \
+            'pip check && python -c "import fastapi, kubernetes, uvicorn"'
