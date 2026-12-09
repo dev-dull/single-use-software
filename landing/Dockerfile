@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 # tini reaps orphaned git helper processes; without an init, uvicorn is PID 1
 # and they pile up as zombies until the container hits pids.max (#124).
