@@ -21,11 +21,12 @@ concurrency:
 
 jobs:
   review:
-    # Skip drafts, and skip fork PRs (their runs have no ANTHROPIC_API_KEY and a
-    # read-only token, so they'd fail rather than no-op).
+    # Skip drafts, and skip fork and Dependabot PRs (their runs have no
+    # ANTHROPIC_API_KEY and a read-only token, so they'd fail rather than no-op).
     if: >-
       github.event.pull_request.draft == false &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

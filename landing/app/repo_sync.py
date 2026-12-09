@@ -6,7 +6,9 @@ import asyncio
 import logging
 import os
 import re
+import signal
 import subprocess
+import threading
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -15,6 +17,7 @@ CLONE_DIR = Path(os.environ.get("SUS_REPO_CLONE_DIR", "/data/repo"))
 APPS_DIR = CLONE_DIR
 
 DEFAULT_SYNC_INTERVAL_SECONDS = 60
+GIT_TIMEOUT_SECONDS = 60
 
 
 def _sync_interval() -> int:
@@ -68,13 +71,50 @@ def _get_repo_url() -> str:
     return url
 
 
+def _run(cmd: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess:
+    """Run *cmd*, killing its whole process group if it times out.
+
+    ``subprocess.run(timeout=...)`` kills only the direct child, so a git
+    helper stuck on the network (``git-remote-https``) would outlive it and
+    pile up while the remote is unreachable (#126).
+    """
+    with subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # start_new_session made the child a group leader, so pgid == pid.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def _run_git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
-    cmd = ["git"] + list(args)
-    return subprocess.run(cmd, cwd=cwd or CLONE_DIR, capture_output=True, text=True, timeout=60)
+    return _run(["git"] + list(args), cwd or CLONE_DIR, GIT_TIMEOUT_SECONDS)
+
+
+# The background loop syncs in a worker thread, so it can overlap with the
+# direct callers (publish, setup). Two gits in one clone fight over index.lock.
+_sync_lock = threading.Lock()
 
 
 def clone_or_pull() -> bool:
     """Clone the app repo (first time) or pull latest changes."""
+    with _sync_lock:
+        return _clone_or_pull()
+
+
+def _clone_or_pull() -> bool:
     url = _get_repo_url()
     if not url:
         logger.warning("SUS_GIT_REPO_URL not set — catalog will be empty")
@@ -112,10 +152,10 @@ async def start_sync_loop(interval_seconds: int | None = None) -> None:
     """Periodically pull the app repo to pick up published apps."""
     if interval_seconds is None:
         interval_seconds = _sync_interval()
-    clone_or_pull()
     while True:
-        await asyncio.sleep(interval_seconds)
         try:
-            clone_or_pull()
+            # In a thread: git can block for minutes and must not stall requests.
+            await asyncio.to_thread(clone_or_pull)
         except Exception:
             logger.exception("Repo sync failed")
+        await asyncio.sleep(interval_seconds)
