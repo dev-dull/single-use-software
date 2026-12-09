@@ -15,6 +15,11 @@ landing:
   port: 8000
   serviceAccount:
     name: sus-landing
+  # -- Share the pod's PID namespace so the pause container reaps orphaned
+  # processes (guards against zombie PID exhaustion, #124)
+  shareProcessNamespace: true
+  # -- Seconds between background pulls of the app repo
+  repoSyncIntervalSeconds: 60
   resources:
     requests:
       cpu: 100m
