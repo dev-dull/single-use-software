@@ -31,6 +31,12 @@ updates:
     schedule:
       interval: weekly
 
+  # The bundled Authelia image tag in charts/sus/values.yaml.
+  - package-ecosystem: helm
+    directory: /charts/sus
+    schedule:
+      interval: weekly
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

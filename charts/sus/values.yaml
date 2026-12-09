@@ -117,9 +117,23 @@ auth:
   authelia:
     image:
       repository: authelia/authelia
-      # Pinned minor tag — Authelia's config schema is version-sensitive.
-      tag: "4.38"
+      # Pinned exactly — Authelia's config schema is version-sensitive.
+      tag: "4.39.28"
       pullPolicy: IfNotPresent
+    # -- Login session lifetime. `expiration` is the hard cap; `inactivity` logs
+    # an idle user out sooner, so keep it at or below the cap. Equal values give a flat
+    # session regardless of idle time — the default suits a working day of
+    # build sessions, which are mostly spent reading and waiting.
+    session:
+      expiration: 10h
+      inactivity: 10h
+    # -- Extra environment variables for the Authelia container (Kubernetes env
+    # entries). Authelia reads any setting from AUTHELIA_* variables, e.g. to
+    # skip its startup clock check, which is fatal when the node clock is skewed:
+    #   extraEnv:
+    #     - name: AUTHELIA_NTP_DISABLE_STARTUP_CHECK
+    #       value: "true"
+    extraEnv: []
     # -- Login-portal branding. Replaces Authelia's default icon with the SUS 🤨
     # logo by default; the rest of the portal (including the "Sign in" text) is
     # left as Authelia ships it.
@@ -143,7 +157,7 @@ auth:
         memory: 512Mi
     # -- Reference file-based users for the homelab quickstart. Each entry needs
     # an argon2id `password` hash (generate with:
-    #   docker run authelia/authelia:4.38 authelia crypto hash generate argon2 --password '<pw>')
+    #   docker run authelia/authelia:4.39.28 authelia crypto hash generate argon2 --password '<pw>')
     # Replace this before exposing SUS to anyone.
     users:
       - username: admin
@@ -156,7 +170,9 @@ auth:
           - default
     secrets:
       # -- If set, the chart will NOT render its own Secret; provide a Secret
-      # with keys: session, storage-encryption, jwt. Recommended for real use.
+      # with four keys: session, storage-encryption, jwt, and users_database.yml
+      # (the full Authelia file-backend user database, which then replaces
+      # auth.authelia.users). Recommended for real use.
       existingSecret: ""
       # -- Placeholder secrets used only when existingSecret is empty. OVERRIDE
       # these (e.g. --set auth.authelia.secrets.session=$(openssl rand -hex 32)).
