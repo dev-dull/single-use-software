@@ -26,6 +26,11 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ .Values.landing.serviceAccount.name }}
+      {{- if .Values.landing.shareProcessNamespace }}
+      # The pause container becomes PID 1 and reaps orphaned git helpers, so
+      # zombies can't exhaust pids.max even on images without an init (#124).
+      shareProcessNamespace: true
+      {{- end }}
       containers:
         - name: landing
           image: "{{ .Values.landing.image.repository }}:{{ .Values.landing.image.tag }}"
@@ -45,6 +50,8 @@ spec:
               value: {{ .Values.buildPod.claudeModel | quote }}
             - name: SUS_REPO_CLONE_DIR
               value: /data/repo
+            - name: SUS_REPO_SYNC_INTERVAL
+              value: {{ .Values.landing.repoSyncIntervalSeconds | quote }}
             {{- if .Values.auth.enabled }}
             - name: SUS_CONFIG_PATH
               value: /config/sus_config.json

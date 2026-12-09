@@ -14,6 +14,22 @@ logger = logging.getLogger(__name__)
 CLONE_DIR = Path(os.environ.get("SUS_REPO_CLONE_DIR", "/data/repo"))
 APPS_DIR = CLONE_DIR
 
+DEFAULT_SYNC_INTERVAL_SECONDS = 60
+
+
+def _sync_interval() -> int:
+    """Seconds between background syncs (``SUS_REPO_SYNC_INTERVAL``)."""
+    raw = os.environ.get("SUS_REPO_SYNC_INTERVAL", "")
+    try:
+        interval = int(raw)
+    except ValueError:
+        interval = 0
+    if interval <= 0:
+        if raw:
+            logger.warning("Ignoring invalid SUS_REPO_SYNC_INTERVAL=%r", raw)
+        return DEFAULT_SYNC_INTERVAL_SECONDS
+    return interval
+
 
 def _get_repo_url() -> str:
     """Get the app repo URL, injecting the git token for HTTPS auth if available."""
@@ -92,8 +108,10 @@ def get_apps_root() -> Path:
     return APPS_DIR
 
 
-async def start_sync_loop(interval_seconds: int = 30) -> None:
+async def start_sync_loop(interval_seconds: int | None = None) -> None:
     """Periodically pull the app repo to pick up published apps."""
+    if interval_seconds is None:
+        interval_seconds = _sync_interval()
     clone_or_pull()
     while True:
         await asyncio.sleep(interval_seconds)
