@@ -1,0 +1,41 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit reviews every non-draft pull request automatically. This runs
+# alongside the Claude review in .github/workflows/claude-review.yaml.
+
+language: en-US
+
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    drafts: false
+  high_level_summary: true
+  poem: false
+
+  path_instructions:
+    - path: "landing/app/**"
+      instructions: |
+        This is the platform's control plane. Build and run pods are untrusted
+        and call this API directly, resolving to the anonymous "guest"
+        identity. Flag any route that reads or writes cluster credentials,
+        secrets or platform configuration without the `require_operator`
+        dependency, and any place a pod-supplied value (team, app slug, pod IP,
+        commit message) reaches a shell command, a file path or a Kubernetes
+        object name unvalidated.
+    - path: "landing/app/repo_sync.py"
+      instructions: |
+        The git remote URL embeds the git token. Flag any log line or
+        exception message that could include the URL or raw git stderr.
+    - path: "charts/sus/**"
+      instructions: |
+        Authentication is opt-in (`auth.enabled`); with it off the chart must
+        render no Authelia resources. Forward-auth annotations must never be
+        applied to the Authelia portal ingress, because that causes an
+        infinite redirect loop. Flag new values that lack a comment in
+        values.yaml.
+    - path: "build-pod/**"
+      instructions: |
+        This image runs untrusted, AI-written app code. Flag anything that
+        widens what a pod can reach: new credentials baked into the image,
+        new network access, or running as root.
