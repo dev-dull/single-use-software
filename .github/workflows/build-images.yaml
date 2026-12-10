@@ -36,7 +36,7 @@ jobs:
 
       - name: Docker metadata (landing)
         id: meta-landing
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.LANDING_IMAGE }}
           tags: |
@@ -58,7 +58,7 @@ jobs:
 
       - name: Docker metadata (build pod)
         id: meta-build
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.BUILD_IMAGE }}
           tags: |
