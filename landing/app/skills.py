@@ -9,7 +9,7 @@ from pathlib import Path
 
 # Skill names come from a form field or URL segment and become file names, so
 # they must be plain: no path separators, no "..", no leading dot.
-_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 
 class SkillsManager:
@@ -22,7 +22,7 @@ class SkillsManager:
         """The file for skill *name* (with or without ``.md``), or None if
         the name could reach outside the skills directory."""
         stem = name.removesuffix(".md")
-        if not _NAME_RE.match(stem):
+        if not _NAME_RE.fullmatch(stem):
             return None
         return self.skills_dir / f"{stem}.md"
 
@@ -98,10 +98,11 @@ class SkillsManager:
 
     def delete_skill(self, name: str) -> bool:
         """Delete a skill file. Returns False if file missing or protected."""
-        if name.upper() == "AUTHORING":
-            return False
         path = self._path_for(name)
         if path is None or not path.is_file():
+            return False
+        # Compare the resolved stem, so "AUTHORING.md" is protected too.
+        if path.stem.upper() == "AUTHORING":
             return False
         path.unlink()
         return True

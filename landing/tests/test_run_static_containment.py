@@ -92,6 +92,13 @@ def test_traversal_in_team_or_app_is_not_served(client, team, slug, path):
         assert secret not in r.text
 
 
+def test_name_check_is_exact():
+    # "$" would also match before a trailing newline; the check must not.
+    assert run_mod._app_dir("team\n", "app") is None
+    assert run_mod._app_dir("team", "app\n") is None
+    assert run_mod._app_dir("team", "app") is not None
+
+
 def test_dotfiles_are_not_served(client):
     r = client.get("/run/team/app/proxy/.env")
     assert r.status_code == 503 and "APP-DOTFILE" not in r.text

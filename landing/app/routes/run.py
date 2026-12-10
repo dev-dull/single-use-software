@@ -74,12 +74,12 @@ async def run_ui(
 
 # team / app_slug become directory names under the repo clone, so they must be
 # plain names: no ".", "..", ".git" or anything else that walks the tree.
-_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 
 
 def _app_dir(team: str, app_slug: str) -> Path | None:
     """The app's directory in the repo clone, or None for unsafe names."""
-    if not (_NAME_RE.match(team) and _NAME_RE.match(app_slug)):
+    if not (_NAME_RE.fullmatch(team) and _NAME_RE.fullmatch(app_slug)):
         return None
     from ..repo_sync import get_apps_root
     return get_apps_root() / team / app_slug

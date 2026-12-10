@@ -22,6 +22,7 @@ def manager(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name", [
     "../outside", "../outside.md", "..", "a/b", "/etc/passwd", ".hidden", "", "a b", "x\x00y",
+    "trailing-newline\n",
 ])
 def test_manager_rejects_unsafe_names(manager, tmp_path, name):
     assert manager.get_skill(name) is None
@@ -53,3 +54,12 @@ def test_create_route_still_creates_a_skill(manager, tmp_path):
                              follow_redirects=False)
     assert r.status_code == 303
     assert (tmp_path / "skills" / "new-skill.md").read_text() == _BODY
+
+
+@pytest.mark.parametrize("name", ["AUTHORING", "AUTHORING.md", "authoring", "Authoring.md"])
+def test_authoring_guide_cannot_be_deleted(manager, tmp_path, name):
+    guide = tmp_path / "skills" / "AUTHORING.md"
+    guide.write_text(_BODY)
+    # Case-insensitive filesystems resolve "authoring.md" to the same file.
+    assert manager.delete_skill(name) is False
+    assert guide.exists()
