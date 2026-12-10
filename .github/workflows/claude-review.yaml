@@ -44,7 +44,7 @@ jobs:
       # 4.x closes the `--post-renderer` arbitrary-executable path that in helm 3
       # was a clean escape from the `Bash(helm template:*)` allowlist. Keep this
       # version in sync with publish-chart.yaml.
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
         with:
           version: v4.2.3
 
