@@ -82,7 +82,16 @@ def _app_dir(team: str, app_slug: str) -> Path | None:
     if not (_NAME_RE.fullmatch(team) and _NAME_RE.fullmatch(app_slug)):
         return None
     from ..repo_sync import get_apps_root
-    return get_apps_root() / team / app_slug
+    try:
+        app_dir = get_apps_root().resolve() / team / app_slug
+        # A team or app directory that is itself a symlink (say, a committed
+        # "team/leak -> ../.git") would become the trusted root below, so only
+        # a real directory at the expected place counts.
+        if app_dir.resolve() != app_dir:
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return app_dir
 
 
 def _static_file(app_dir: Path, path: str) -> Path | None:
@@ -103,7 +112,8 @@ def _static_file(app_dir: Path, path: str) -> Path | None:
         candidate = root.joinpath(*parts).resolve()
         if candidate.is_relative_to(root) and candidate.is_file():
             return candidate
-    except (OSError, ValueError):  # e.g. an embedded NUL byte
+    # An embedded NUL byte; a symlink loop (RuntimeError before Python 3.13).
+    except (OSError, ValueError, RuntimeError):
         pass
     return None
 

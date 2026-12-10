@@ -19,12 +19,16 @@ class SkillsManager:
         self.skills_dir = Path(skills_dir)
 
     def _path_for(self, name: str) -> Path | None:
-        """The file for skill *name* (with or without ``.md``), or None if
-        the name could reach outside the skills directory."""
-        stem = name.removesuffix(".md")
-        if not _NAME_RE.fullmatch(stem):
+        """The file for skill *name*, or None if the name could reach
+        outside the skills directory.
+
+        *name* is the file's stem, exactly as ``list_skills`` reports it. It
+        is never trimmed: reading "x.md" as "x" would make the listed entry
+        for a file called ``x.md.md`` act on ``x.md`` instead.
+        """
+        if not _NAME_RE.fullmatch(name):
             return None
-        return self.skills_dir / f"{stem}.md"
+        return self.skills_dir / f"{name}.md"
 
     # ------------------------------------------------------------------
     # Queries
@@ -101,7 +105,6 @@ class SkillsManager:
         path = self._path_for(name)
         if path is None or not path.is_file():
             return False
-        # Compare the resolved stem, so "AUTHORING.md" is protected too.
         if path.stem.upper() == "AUTHORING":
             return False
         path.unlink()

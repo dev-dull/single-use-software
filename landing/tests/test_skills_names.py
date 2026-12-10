@@ -33,7 +33,7 @@ def test_manager_rejects_unsafe_names(manager, tmp_path, name):
 
 
 def test_manager_accepts_plain_names(manager):
-    manager.save_skill("my-skill_2.md", _BODY)
+    manager.save_skill("my-skill_2", _BODY)
     manager.save_skill("AUTHORING", _BODY)
     assert manager.get_skill("my-skill_2")["content"] == _BODY
     assert manager.get_skill("example") is not None
@@ -63,3 +63,36 @@ def test_authoring_guide_cannot_be_deleted(manager, tmp_path, name):
     # Case-insensitive filesystems resolve "authoring.md" to the same file.
     assert manager.delete_skill(name) is False
     assert guide.exists()
+
+
+def test_listed_double_suffix_file_does_not_act_on_its_neighbour(manager, tmp_path):
+    # A hand-made "x.md.md" is listed as "x.md". That entry must not read,
+    # overwrite or delete the separate skill "x".
+    skills = tmp_path / "skills"
+    (skills / "example.md.md").write_text("LEGACY")
+    assert "example.md" in [s["name"] for s in manager.list_skills()]
+    assert manager.get_skill("example.md") is None
+    assert manager.delete_skill("example.md") is False
+    with pytest.raises(ValueError):
+        manager.save_skill("example.md", "PWNED")
+    assert (skills / "example.md").read_text() == _BODY
+    assert (skills / "example.md.md").read_text() == "LEGACY"
+
+
+def test_update_routes_save_under_the_same_name(manager, tmp_path):
+    new_body = _BODY + "\nMore.\n"
+    client = TestClient(app)
+    r = client.post("/skills/example/update", data={"content": new_body}, follow_redirects=False)
+    assert r.status_code == 303
+    assert (tmp_path / "skills" / "example.md").read_text() == new_body
+    r = client.put("/skills/example", data={"content": _BODY}, follow_redirects=False)
+    assert r.status_code == 303
+    assert (tmp_path / "skills" / "example.md").read_text() == _BODY
+    assert sorted(p.name for p in (tmp_path / "skills").iterdir()) == ["example.md"]
+
+
+def test_create_route_accepts_a_name_typed_with_md(manager, tmp_path):
+    r = TestClient(app).post("/skills", data={"name": "typed.md", "content": _BODY},
+                             follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/skills/typed"
+    assert (tmp_path / "skills" / "typed.md").read_text() == _BODY

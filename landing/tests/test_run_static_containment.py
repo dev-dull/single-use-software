@@ -114,3 +114,33 @@ def test_symlink_out_of_the_app_is_not_served(client):
 def test_helper_rejects_nul_bytes(tmp_path):
     (tmp_path / "index.html").write_text("x")
     assert run_mod._static_file(tmp_path, "index.html\x00.png") is None
+
+
+@pytest.mark.parametrize("make_link", [
+    # The app directory itself is a link to the clone's .git directory.
+    lambda clone: os.symlink("../.git", clone / "team" / "leak"),
+    # The team directory is a link, so "leak" below it is really .git.
+    lambda clone: (os.symlink(".", clone / "linkteam"), os.symlink(".git", clone / "leak")),
+])
+def test_symlinked_app_root_is_not_served(client, tmp_path, make_link):
+    clone = tmp_path / "clone"
+    make_link(clone)
+    for url in ("/run/team/leak/proxy/config", "/run/linkteam/leak/proxy/config",
+                "/run/linkteam/team/proxy/app/index.html"):
+        r = client.get(url)
+        assert r.status_code == 503, url
+        assert "TOKEN" not in r.text and "INDEX" not in r.text
+
+
+def test_symlinked_team_directory_is_not_an_app_root(client, tmp_path):
+    clone = tmp_path / "clone"
+    os.symlink("team", clone / "alias")
+    assert run_mod._app_dir("alias", "app") is None
+    assert run_mod._app_dir("team", "app") == (clone / "team" / "app").resolve()
+
+
+def test_symlink_loop_falls_through(client, tmp_path):
+    # Path.resolve() raises RuntimeError on a loop before Python 3.13.
+    os.symlink("loop", tmp_path / "clone" / "team" / "app" / "loop")
+    assert client.get("/run/team/app/proxy/loop").status_code == 503
+    assert client.get("/run/team/app/proxy/loop/x").status_code == 503
