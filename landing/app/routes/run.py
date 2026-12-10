@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -68,6 +69,46 @@ async def run_ui(
 
 
 # ---------------------------------------------------------------------------
+# Static-file fallback — path containment
+# ---------------------------------------------------------------------------
+
+# team / app_slug become directory names under the repo clone, so they must be
+# plain names: no ".", "..", ".git" or anything else that walks the tree.
+_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+
+
+def _app_dir(team: str, app_slug: str) -> Path | None:
+    """The app's directory in the repo clone, or None for unsafe names."""
+    if not (_NAME_RE.match(team) and _NAME_RE.match(app_slug)):
+        return None
+    from ..repo_sync import get_apps_root
+    return get_apps_root() / team / app_slug
+
+
+def _static_file(app_dir: Path, path: str) -> Path | None:
+    """Resolve a client-supplied *path* to a file inside *app_dir*, or None.
+
+    *path* is attacker-controlled (the landing pod holds the platform's
+    credentials, and pods can reach this route as guests), so nothing outside
+    the app's own directory may be served (#120).
+    """
+    parts = [part for part in path.split("/") if part] or ["index.html"]
+    # Covers "..", "." and dotfiles (.git, .env) in one rule.
+    if any(part.startswith(".") for part in parts):
+        return None
+    try:
+        root = app_dir.resolve()
+        # resolve() follows symlinks, so a link committed in an app's repo
+        # that points outside the app is caught by the containment check too.
+        candidate = root.joinpath(*parts).resolve()
+        if candidate.is_relative_to(root) and candidate.is_file():
+            return candidate
+    except (OSError, ValueError):  # e.g. an embedded NUL byte
+        pass
+    return None
+
+
+# ---------------------------------------------------------------------------
 # HTTP proxy — run pod app traffic
 # ---------------------------------------------------------------------------
 
@@ -125,18 +166,15 @@ async def run_proxy(
             logger.warning("Stale pod_ip %s for %s/%s — falling through to static files", pod_ip, team, app_slug)
 
     # 3. Fall back to serving static files from the repo clone (for static apps).
-    from ..repo_sync import get_apps_root
-    app_dir = get_apps_root() / team / app_slug
-    serve_path = path.strip("/") if path.strip("/") else "index.html"
-    static_file = app_dir / serve_path
-    if static_file.is_file():
+    app_dir = _app_dir(team, app_slug)
+    static_file = _static_file(app_dir, path) if app_dir else None
+    if static_file:
         from fastapi.responses import FileResponse
         return FileResponse(static_file)
 
     # 4. App exists in the repo but no running pod —
     # check if a pod is already starting, otherwise create one.
-    sus_json = app_dir / "sus.json"
-    if sus_json.is_file():
+    if app_dir and (app_dir / "sus.json").is_file():
         try:
             import os
             mgr = _get_run_pod_mgr()

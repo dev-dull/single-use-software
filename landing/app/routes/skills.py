@@ -132,7 +132,19 @@ async def skills_create(
             },
         )
 
-    _manager.save_skill(clean_name, content)
+    try:
+        _manager.save_skill(clean_name, content)
+    except ValueError as exc:
+        return _templates.TemplateResponse(
+            request,
+            "skill_editor.html",
+            context={
+                "mode": "create",
+                "skill": {"name": clean_name.removesuffix(".md"), "content": content},
+                "errors": [str(exc)],
+            },
+            status_code=400,
+        )
     return RedirectResponse(
         url=f"/skills/{clean_name.removesuffix('.md')}",
         status_code=303,
@@ -158,7 +170,10 @@ async def skills_update(
             },
         )
 
-    _manager.save_skill(f"{name}.md", content)
+    try:
+        _manager.save_skill(f"{name}.md", content)
+    except ValueError as exc:
+        return HTMLResponse(status_code=400, content=str(exc))
     return RedirectResponse(url=f"/skills/{name}", status_code=303)
 
 
@@ -172,7 +187,10 @@ async def skills_put(request: Request, name: str) -> RedirectResponse:
     if not validation["valid"]:
         return HTMLResponse(status_code=400, content=str(validation["errors"]))
 
-    _manager.save_skill(f"{name}.md", content)
+    try:
+        _manager.save_skill(f"{name}.md", content)
+    except ValueError as exc:
+        return HTMLResponse(status_code=400, content=str(exc))
     return RedirectResponse(url=f"/skills/{name}", status_code=303)
 
 
