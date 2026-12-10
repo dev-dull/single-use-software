@@ -10,6 +10,8 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+    # Without this only pull requests into the default branch are reviewed.
+    base_branches: [".*"]
   high_level_summary: true
   poem: false
 
