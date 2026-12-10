@@ -30,6 +30,13 @@ updates:
       - /build-pod
     schedule:
       interval: weekly
+    ignore:
+      # Stay on the current Python minor. Published apps run on the build
+      # image's interpreter and pin their own requirements, so a minor bump
+      # is a deliberate migration, not a routine update. Revisit before
+      # Python 3.12 reaches end of life (October 2028).
+      - dependency-name: python
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
   # The bundled Authelia image tag in charts/sus/values.yaml.
   - package-ecosystem: helm
