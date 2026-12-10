@@ -116,9 +116,7 @@ async def skills_create(
 ):
     """Create a new skill from form submission."""
     # Normalise name.
-    clean_name = name.strip().lower().replace(" ", "-")
-    if not clean_name.endswith(".md"):
-        clean_name = f"{clean_name}.md"
+    clean_name = name.strip().lower().replace(" ", "-").removesuffix(".md")
 
     validation = _manager.validate_skill(content)
     if not validation["valid"]:
@@ -127,14 +125,26 @@ async def skills_create(
             "skill_editor.html",
             context={
                 "mode": "create",
-                "skill": {"name": clean_name.removesuffix(".md"), "content": content},
+                "skill": {"name": clean_name, "content": content},
                 "errors": validation["errors"],
             },
         )
 
-    _manager.save_skill(clean_name, content)
+    try:
+        _manager.save_skill(clean_name, content)
+    except ValueError as exc:
+        return _templates.TemplateResponse(
+            request,
+            "skill_editor.html",
+            context={
+                "mode": "create",
+                "skill": {"name": clean_name, "content": content},
+                "errors": [str(exc)],
+            },
+            status_code=400,
+        )
     return RedirectResponse(
-        url=f"/skills/{clean_name.removesuffix('.md')}",
+        url=f"/skills/{clean_name}",
         status_code=303,
     )
 
@@ -158,7 +168,10 @@ async def skills_update(
             },
         )
 
-    _manager.save_skill(f"{name}.md", content)
+    try:
+        _manager.save_skill(name, content)
+    except ValueError as exc:
+        return HTMLResponse(status_code=400, content=str(exc))
     return RedirectResponse(url=f"/skills/{name}", status_code=303)
 
 
@@ -172,7 +185,10 @@ async def skills_put(request: Request, name: str) -> RedirectResponse:
     if not validation["valid"]:
         return HTMLResponse(status_code=400, content=str(validation["errors"]))
 
-    _manager.save_skill(f"{name}.md", content)
+    try:
+        _manager.save_skill(name, content)
+    except ValueError as exc:
+        return HTMLResponse(status_code=400, content=str(exc))
     return RedirectResponse(url=f"/skills/{name}", status_code=303)
 
 

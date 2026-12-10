@@ -7,11 +7,28 @@ import re
 from pathlib import Path
 
 
+# Skill names come from a form field or URL segment and become file names, so
+# they must be plain: no path separators, no "..", no leading dot.
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
 class SkillsManager:
     """Manage guidance skill Markdown files in a directory."""
 
     def __init__(self, skills_dir: str) -> None:
         self.skills_dir = Path(skills_dir)
+
+    def _path_for(self, name: str) -> Path | None:
+        """The file for skill *name*, or None if the name could reach
+        outside the skills directory.
+
+        *name* is the file's stem, exactly as ``list_skills`` reports it. It
+        is never trimmed: reading "x.md" as "x" would make the listed entry
+        for a file called ``x.md.md`` act on ``x.md`` instead.
+        """
+        if not _NAME_RE.fullmatch(name):
+            return None
+        return self.skills_dir / f"{name}.md"
 
     # ------------------------------------------------------------------
     # Queries
@@ -53,8 +70,8 @@ class SkillsManager:
 
     def get_skill(self, name: str) -> dict | None:
         """Read a single skill file. Returns name, content, path or None."""
-        path = self.skills_dir / f"{name}.md"
-        if not path.is_file():
+        path = self._path_for(name)
+        if path is None or not path.is_file():
             return None
         try:
             content = path.read_text(encoding="utf-8")
@@ -71,19 +88,24 @@ class SkillsManager:
     # ------------------------------------------------------------------
 
     def save_skill(self, name: str, content: str) -> None:
-        """Write or overwrite a skill file. *name* must end in .md."""
-        if not name.endswith(".md"):
-            name = f"{name}.md"
-        path = self.skills_dir / name
+        """Write or overwrite a skill file.
+
+        Raises ``ValueError`` for a name that isn't a plain skill name.
+        """
+        path = self._path_for(name)
+        if path is None:
+            raise ValueError(
+                "Skill names may only contain letters, numbers, hyphens and underscores."
+            )
         self.skills_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
 
     def delete_skill(self, name: str) -> bool:
         """Delete a skill file. Returns False if file missing or protected."""
-        if name.upper() == "AUTHORING":
+        path = self._path_for(name)
+        if path is None or not path.is_file():
             return False
-        path = self.skills_dir / f"{name}.md"
-        if not path.is_file():
+        if path.stem.upper() == "AUTHORING":
             return False
         path.unlink()
         return True
