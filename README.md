@@ -12,19 +12,7 @@ No coding required. Describe your app in plain language, watch it appear in a li
 
 ---
 
-## Demo
-
-**Build an app, end to end:**
-
-[![Watch the SUS demo](https://img.youtube.com/vi/LAcHn5zU8Vk/maxresdefault.jpg)](https://youtu.be/LAcHn5zU8Vk)
-
-[Watch on YouTube →](https://youtu.be/LAcHn5zU8Vk)
-
-**Multi-user logins (Authelia auth):**
-
-[![Watch the SUS auth demo](https://img.youtube.com/vi/SNVmmdy6uvQ/maxresdefault.jpg)](https://youtu.be/SNVmmdy6uvQ)
-
-[Watch on YouTube →](https://youtu.be/SNVmmdy6uvQ)
+![The SUS desktop, with a DNS lookup app open in a window](docs/images/desktop.png)
 
 ---
 
@@ -304,6 +292,24 @@ make redeploy     # Rebuild + upgrade + restart
 - [Starter Pack](https://github.com/dev-dull/sus-starter-pack) — fork this for your apps
 - [Design Document](SUS%20-%20Platform%20Design.md) — detailed architecture and design decisions
 - [Issues](https://github.com/dev-dull/single-use-software/issues) — bugs, features, and discussion
+
+---
+
+## Legacy Demos
+
+These videos show earlier versions of SUS.
+
+**Build an app, end to end:**
+
+[![Watch the SUS demo](https://img.youtube.com/vi/LAcHn5zU8Vk/maxresdefault.jpg)](https://youtu.be/LAcHn5zU8Vk)
+
+[Watch on YouTube →](https://youtu.be/LAcHn5zU8Vk)
+
+**Multi-user logins (Authelia auth):**
+
+[![Watch the SUS auth demo](https://img.youtube.com/vi/SNVmmdy6uvQ/maxresdefault.jpg)](https://youtu.be/SNVmmdy6uvQ)
+
+[Watch on YouTube →](https://youtu.be/SNVmmdy6uvQ)
 
 ---
 
