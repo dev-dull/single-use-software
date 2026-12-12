@@ -8,17 +8,17 @@ import pytest
 
 class _Mgr:
     def __init__(self, pods=None, appear_after=None, fail_delete=False, fail_create=False):
-        self.pods = dict(pods or {})          # (team, app) -> pod dict
+        self.pods = dict(pods or {})          # (team, app) -> [pod dict, ...]
         self.appear_after = appear_after      # finds before a pod shows up
         self.finds = 0
         self.deleted, self.created = [], []
         self.fail_delete, self.fail_create = fail_delete, fail_create
 
-    def find_run_pod(self, team, app_slug, **_kwargs):
+    def find_run_pods(self, team, app_slug):
         self.finds += 1
         if self.appear_after is not None and self.finds > self.appear_after:
-            return {"name": "run-late", "image": "img:late"}
-        return self.pods.get((team, app_slug))
+            return [{"name": "run-late", "image": "img:late"}]
+        return list(self.pods.get((team, app_slug), []))
 
     def delete_run_pod(self, name):
         if self.fail_delete:
@@ -48,7 +48,7 @@ def use(monkeypatch):
 
 
 def test_restart_recreates_with_the_same_image_and_forgets_the_address(use):
-    mgr = use(_Mgr({("sales", "dashboard"): {"name": "run-old", "image": "registry/app:v3"}}))
+    mgr = use(_Mgr({("sales", "dashboard"): [{"name": "run-old", "image": "registry/app:v3"}]}))
     run_routes._run_pod_ips[("sales", "dashboard")] = (0.0, True, "10.0.0.1")
     assert restart.restart_run_pods(["sales/dashboard"]) == []
     assert mgr.deleted == ["run-old"]
@@ -63,16 +63,45 @@ def test_app_with_no_pod_is_left_to_start_on_demand(use):
 
 
 def test_failed_delete_is_reported_and_other_apps_still_restart(use):
-    mgr = use(_Mgr({("a", "one"): {"name": "run-1", "image": "i"},
-                    ("a", "two"): {"name": "run-2", "image": "i"}}, fail_delete=True))
+    mgr = use(_Mgr({("a", "one"): [{"name": "run-1", "image": "i"}],
+                    ("a", "two"): [{"name": "run-2", "image": "i"}]}, fail_delete=True))
     assert restart.restart_run_pods(["a/one", "a/two"]) == ["a/one", "a/two"]
 
 
-def test_failed_replacement_is_not_a_failed_restart(use):
-    # The old pod is gone; the run route starts a new one on the next request.
-    mgr = use(_Mgr({("a", "one"): {"name": "run-1", "image": "i"}}, fail_create=True))
-    assert restart.restart_run_pods(["a/one"]) == []
+def test_failed_replacement_is_reported(use):
+    # The old pod is gone and the run route would start one with the default
+    # image, which may not be the version that was running.
+    mgr = use(_Mgr({("a", "one"): [{"name": "run-1", "image": "i"}]}, fail_create=True))
+    assert restart.restart_run_pods(["a/one"]) == ["a/one"]
     assert mgr.deleted == ["run-1"]
+
+
+def test_every_run_pod_of_the_app_is_replaced_by_one(use):
+    # Overlapping operations can leave two; both hold the old environment.
+    mgr = use(_Mgr({("a", "one"): [{"name": "run-1", "image": "img:v2"},
+                                   {"name": "run-2", "image": "img:v2"}]}))
+    assert restart.restart_run_pods(["a/one"]) == []
+    assert mgr.deleted == ["run-1", "run-2"]
+    assert mgr.created == [("a", "one", "img:v2")]
+
+
+def test_restarts_of_one_app_do_not_overlap(use):
+    import threading
+
+    inside = {"now": 0, "max": 0}
+
+    class _Slow(_Mgr):
+        def find_run_pods(self, team, app_slug):
+            inside["now"] += 1
+            inside["max"] = max(inside["max"], inside["now"])
+            __import__("time").sleep(0.05)
+            inside["now"] -= 1
+            return []
+
+    use(_Slow())
+    threads = [threading.Thread(target=restart.restart_run_pods, args=(["a/one"],)) for _ in range(4)]
+    [t.start() for t in threads]; [t.join() for t in threads]
+    assert inside["max"] == 1
 
 
 def test_pod_being_created_right_now_is_waited_for_and_replaced(use):

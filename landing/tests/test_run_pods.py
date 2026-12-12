@@ -142,3 +142,14 @@ def test_failed_create_keeps_another_attempts_reservation():
     run_pods_mod.unmark_created("team", "app", a)
     assert run_pods_mod.recently_created("team", "app")
     run_pods_mod._recent_creates.clear()
+
+
+def test_find_run_pods_returns_every_usable_pod():
+    mgr = _manager([
+        _pod("run-a", "Running", "10.0.0.1"),
+        _pod("run-b", "Pending"),
+        _pod("run-done", "Succeeded"),
+        _pod("run-going", "Running", "10.0.0.3", deleting=True),
+    ])
+    assert [p["name"] for p in mgr.find_run_pods("team", "app")] == ["run-a", "run-b"]
+    assert mgr._core.deleted == []      # a plain lookup; it removes nothing

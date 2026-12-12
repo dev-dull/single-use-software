@@ -266,3 +266,25 @@ def test_api_list_reports_a_permission_problem_clearly(env, monkeypatch):
     r = client().get("/api/secrets")
     assert r.status_code == 502 and "not allowed" in r.json()["error"]
     assert "secret body" not in r.text
+
+
+def test_rejected_create_keeps_chosen_apps_even_without_a_catalog(env, monkeypatch):
+    client, _, _, _ = env
+    monkeypatch.setattr(page, "_catalog_apps", lambda: [])
+    r = _create(client(), new_key=["bad-key", ""])
+    assert r.status_code == 400
+    assert 'name="other_apps"' in r.text and 'value="sales/dashboard"' in r.text
+
+
+def test_create_succeeds_even_if_the_index_cannot_be_read_back(env, monkeypatch):
+    client, core, store, restarted = env
+    real_create = store.create
+
+    def create_then_break(*a, **k):
+        name = real_create(*a, **k)
+        monkeypatch.setattr(store, "get", lambda *_: (_ for _ in ()).throw(RuntimeError("boom")))
+        return name
+
+    monkeypatch.setattr(store, "create", create_then_break)
+    r = _create(client())
+    assert r.status_code == 303 and restarted == [["sales/dashboard"]]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 logger = logging.getLogger(__name__)
@@ -11,10 +12,23 @@ logger = logging.getLogger(__name__)
 # so it can be replaced: it may have been built with the old bindings.
 _IN_FLIGHT_WAIT_SECONDS = 5.0
 
+# One restart per app at a time. Two overlapping saves would otherwise each
+# delete the same pod and each start a replacement.
+_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _lock_for(app: str) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(app, threading.Lock())
+
 
 def restart_run_pods(apps: list[str]) -> list[str]:
-    """Replace the run pod of each ``team/app``. Returns the apps that could
+    """Replace the run pods of each ``team/app``. Returns the apps that could
     not be restarted.
+
+    Every run pod the app has is replaced, not just the first one found: a
+    stray extra pod would keep serving with the old environment.
 
     The replacement is created here, with the image the old pod was running,
     rather than left to the run route: that route always uses the default
@@ -23,47 +37,63 @@ def restart_run_pods(apps: list[str]) -> list[str]:
     Build sessions are left alone: restarting one would end someone's work.
     They get the change the next time they start.
     """
-    from .run_pods import RunPodManager, recently_created
+    from .run_pods import RunPodManager
 
-    failed: list[str] = []
     try:
         mgr = RunPodManager()
     except Exception:
         logger.warning("Could not reach the cluster to restart apps", exc_info=True)
         return list(apps)
 
+    failed: list[str] = []
     for app in apps:
         team, _, app_slug = app.partition("/")
-        try:
-            pod = mgr.find_run_pod(team, app_slug)
-            if pod is None and recently_created(team, app_slug):
-                # A pod is on its way and may carry the old bindings.
-                deadline = time.monotonic() + _IN_FLIGHT_WAIT_SECONDS
-                while pod is None and time.monotonic() < deadline:
-                    time.sleep(0.5)
-                    pod = mgr.find_run_pod(team, app_slug)
-                if pod is None:
-                    logger.warning("%s is starting but its pod did not appear; not restarted", app)
+        with _lock_for(app):
+            try:
+                if not _restart_one(mgr, team, app_slug):
                     failed.append(app)
-                    continue
-            if pod:
-                mgr.delete_run_pod(pod["name"])
-                if pod.get("image"):
-                    try:
-                        mgr.create_run_pod(team=team, app_slug=app_slug, image=pod["image"])
-                    except Exception:
-                        # The run route starts one on the next request.
-                        logger.warning(
-                            "Deleted the run pod of %s but could not start its replacement",
-                            app, exc_info=True,
-                        )
-                logger.info("Restarted %s after a credential change", app)
-        except Exception:
-            logger.warning("Could not restart %s after a credential change", app, exc_info=True)
-            failed.append(app)
-        finally:
-            _forget_address(team, app_slug)
+            except Exception:
+                logger.warning("Could not restart %s after a credential change", app, exc_info=True)
+                failed.append(app)
+            finally:
+                _forget_address(team, app_slug)
     return failed
+
+
+def _restart_one(mgr, team: str, app_slug: str) -> bool:
+    from .run_pods import recently_created
+
+    app = f"{team}/{app_slug}"
+    pods = mgr.find_run_pods(team, app_slug)
+    if not pods and recently_created(team, app_slug):
+        # A pod is on its way and may carry the old bindings.
+        deadline = time.monotonic() + _IN_FLIGHT_WAIT_SECONDS
+        while not pods and time.monotonic() < deadline:
+            time.sleep(0.5)
+            pods = mgr.find_run_pods(team, app_slug)
+        if not pods:
+            logger.warning("%s is starting but its pod did not appear; not restarted", app)
+            return False
+    if not pods:
+        return True  # nothing running; it starts with the new values on demand
+
+    image = next((p.get("image") for p in pods if p.get("image")), None)
+    for pod in pods:
+        mgr.delete_run_pod(pod["name"])
+    if not image:
+        return True  # the run route starts one on the next request
+    try:
+        mgr.create_run_pod(team=team, app_slug=app_slug, image=image)
+    except Exception:
+        # The old pods are gone and the run route will start one on the next
+        # request, but with the default image: say so rather than report success.
+        logger.warning(
+            "Deleted the run pod of %s but could not start its replacement (image %s)",
+            app, image, exc_info=True,
+        )
+        return False
+    logger.info("Restarted %s after a credential change", app)
+    return True
 
 
 def _forget_address(team: str, app_slug: str) -> None:

@@ -285,6 +285,8 @@ make redeploy     # Rebuild + upgrade + restart
 - `/debug/build-chain/{team}/{app}` — Diagnostic endpoint that tests the full build pipeline
 - `/debug/env` — Show configured environment variables
 - `/credentials` — Add credentials (API keys, passwords, connection strings) and choose which apps may use each one. An app receives a credential's keys as environment variables. Operator-only.
+  - Choosing an app gives the credential to its published app and to build sessions for it. Anyone who can log in can open a build session for any app, so treat a bound credential as shared with every user of your SUS.
+  - With authentication disabled (the default single-user mode) there is no separation at all: every caller, including an app's own code, counts as the operator.
 - `/api/secrets` — JSON API over the same credentials (operator-only; not accessible to build/run pods; never returns values)
 
 ---

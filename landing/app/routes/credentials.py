@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from ..credentials import CredentialError, CredentialStore
+from ..credentials import CredentialError, CredentialStore, normalise_apps
 from ..deps import require_operator
 
 logger = logging.getLogger(__name__)
@@ -142,13 +142,19 @@ async def _render_list(request: Request, *, error: str = "", notice: str = "",
         credentials, error = [], error or message
         status_code = status_code if status_code != 200 else 502
     form = form or {}
+    catalog = _catalog_apps()
+    chosen = form.get("apps", [])
+    # A chosen app with no checkbox to show it (the catalog could not be read)
+    # goes into the text field, so resubmitting does not drop it.
+    stray = [a for a in chosen if a not in catalog]
+    other_apps = ", ".join(p for p in [form.get("other_apps", "").strip(), *stray] if p)
     return _templates.TemplateResponse(
         request, "credentials.html",
         context={
             "credentials": credentials,
-            "catalog_apps": _catalog_apps(),
-            "chosen": form.get("apps", []),
-            "other_apps": form.get("other_apps", ""),
+            "catalog_apps": catalog,
+            "chosen": chosen,
+            "other_apps": other_apps,
             "new_rows": range(_NEW_ROWS),
             "error": error,
             "notice": notice,
@@ -176,7 +182,7 @@ async def credentials_create(request: Request):
     try:
         values = _new_values_from_form(form)
         apps = _apps_from_form(form)
-        name = await asyncio.to_thread(
+        await asyncio.to_thread(
             _get_store().create, display_name, description, values, apps
         )
     except Exception as exc:
@@ -189,8 +195,7 @@ async def credentials_create(request: Request):
                   "other_apps": str(form.get("other_apps", ""))},
         )
     # An app that is already running only sees the credential after a restart.
-    created = await asyncio.to_thread(_get_store().get, name)
-    failed = await _restart_apps(created["apps"] if created else [])
+    failed = await _restart_apps(normalise_apps(apps))
     if failed:
         return await _render_list(request, notice=_notice("Credential added.", failed))
     return RedirectResponse(url="/credentials?saved=created", status_code=303)

@@ -314,3 +314,64 @@ def test_is_managed(store, core):
     store.create("Thing", "", {"A_KEY": "1"}, [])
     core.add_secret("other", X="1")
     assert store.is_managed("thing") and not store.is_managed("other")
+
+
+@pytest.mark.parametrize("body", ["[]", '"x"', '{"a": []}', "not json"])
+def test_damaged_index_is_reported_and_never_overwritten(store, core, body):
+    core.add_secret("existing", A_KEY="1")
+    core.configmaps[INDEX_CONFIGMAP] = {"version": 1, "data": {"index.json": body}}
+    with pytest.raises(CredentialError) as exc:
+        store.create("New", "", {"A_KEY": "1"}, [])
+    assert exc.value.status == 500
+    assert core.configmaps[INDEX_CONFIGMAP]["data"]["index.json"] == body
+    assert "new" not in core.secrets
+
+
+def test_total_size_is_checked_with_a_plain_message(store, core):
+    big = "x" * (60 * 1024)
+    values = {f"KEY_{i}": big for i in range(14)}     # each fine, together too much
+    with pytest.raises(CredentialError) as exc:
+        store.create("Big", "", values, [])
+    assert "too large" in str(exc.value) and core.secrets == {}
+    store.create("Fits", "", {f"KEY_{i}": big for i in range(12)}, [])
+    with pytest.raises(CredentialError):
+        store.update("fits", "Fits", "", {"MORE": big, "MORE2": big}, [], [])
+
+
+def test_marker_keys_do_not_count_towards_the_key_limit(store, core):
+    from app.credentials import MAX_KEYS
+
+    store.create("Full", "", {f"KEY_{i}": "v" for i in range(MAX_KEYS)}, [])
+    core.secrets["full"]["data"]["_dn_RnVsbA"] = "MQ=="      # imported marker
+    store.update("full", "Full", "", {"KEY_0": "changed"}, [], [])
+    assert core.value("full", "KEY_0") == "changed"
+    assert "_dn_RnVsbA" in core.secrets["full"]["data"]      # left in place
+
+
+def test_edit_is_refused_once_the_name_becomes_protected(store, core, monkeypatch):
+    store.create("Thing", "", {"A_KEY": "1"}, [])
+    monkeypatch.setenv("SUS_PROTECTED_SECRETS", "thing")
+    with pytest.raises(CredentialError):
+        store.update("thing", "Thing", "", {"A_KEY": "2"}, [], [])
+    assert core.value("thing", "A_KEY") == "1"
+
+
+def test_partial_failure_restarts_apps_bound_since_the_form_was_opened(store, core):
+    store.create("Thing", "", {"A_KEY": "old"}, [])
+    real_read = store._read_index
+    calls = {"n": 0}
+
+    def read(*a):
+        calls["n"] += 1
+        result = real_read()
+        if calls["n"] == 1:      # another operator binds an app, which starts
+            CredentialStore(core=core, namespace="sus-workloads").update(
+                "thing", "Thing", "", {}, [], ["a/late"])
+            core.conflicts = 99  # ... and then this save's index write fails
+        return result
+
+    store._read_index = read
+    with pytest.raises(CredentialError) as exc:
+        store.update("thing", "Thing", "", {"A_KEY": "new"}, [], [])
+    assert core.value("thing", "A_KEY") == "new"
+    assert exc.value.affected == ["a/late"]

@@ -1,0 +1,30 @@
+{{- if .Values.networkPolicy.isolateWorkloads }}
+# Only the landing app may open connections to build and run pods.
+#
+# A build pod serves a writable terminal with no login of its own, and both
+# kinds of pod hold credentials in their environment (the git token, the
+# Anthropic key in build pods, and any credentials an operator bound to the
+# app). The landing app is the only intended client: it proxies the terminal
+# and the app's HTTP traffic after resolving who is asking. Without this
+# policy any pod in the cluster, including another app, could connect straight
+# to a build pod's terminal and read that environment.
+#
+# Needs a CNI that enforces NetworkPolicy (k3s does by default). On one that
+# does not, this object is accepted and has no effect.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "sus.fullname" . }}-workloads
+  namespace: {{ .Values.namespaces.workloads }}
+  labels:
+    {{- include "sus.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.namespaces.platform }}
+{{- end }}

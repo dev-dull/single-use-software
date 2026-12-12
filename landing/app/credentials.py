@@ -49,6 +49,8 @@ _RESERVED_PREFIXES = ("SUS_", "APP_", "GIT_", "ANTHROPIC_", "CLAUDE_", "KUBERNET
 
 MAX_KEYS = 64
 MAX_VALUE_BYTES = 64 * 1024
+# Kubernetes refuses a Secret over 1 MiB; stay clear of it with a plain message.
+MAX_TOTAL_BYTES = 768 * 1024
 
 
 class CredentialError(Exception):
@@ -157,7 +159,15 @@ class CredentialStore:
                 "The credential index is damaged. Fix or delete the "
                 f"{INDEX_CONFIGMAP} ConfigMap.", status=500,
             )
-        return (index if isinstance(index, dict) else {}), cm
+        if not isinstance(index, dict) or not all(isinstance(v, dict) for v in index.values()):
+            # Treating this as empty would let the next save overwrite it and
+            # orphan every credential.
+            logger.error("Credential index %s does not have the expected shape", INDEX_CONFIGMAP)
+            raise CredentialError(
+                "The credential index is damaged. Fix or delete the "
+                f"{INDEX_CONFIGMAP} ConfigMap.", status=500,
+            )
+        return index, cm
 
     def _change_index(self, change) -> dict[str, dict]:
         """Apply ``change(index)`` and save, retrying if someone else saved first."""
@@ -223,6 +233,14 @@ class CredentialStore:
                 raise CredentialError(problem)
             if len(value.encode()) > MAX_VALUE_BYTES:
                 raise CredentialError(f"The value for “{key}” is too large.")
+
+    @staticmethod
+    def _check_total(sizes: list[int]) -> None:
+        if sum(sizes) > MAX_TOTAL_BYTES:
+            raise CredentialError(
+                "This credential is too large to store. Shorten its values or "
+                "split it into two credentials."
+            )
 
     # ------------------------------------------------------------------
     # Queries
@@ -307,6 +325,7 @@ class CredentialStore:
         if len(values) > MAX_KEYS:
             raise CredentialError(f"A credential can hold at most {MAX_KEYS} keys.")
         self._check_values(values)
+        self._check_total([len(k) + len(v.encode()) for k, v in values.items()])
         apps = normalise_apps(apps)
 
         index, _ = self._read_index()
@@ -371,6 +390,8 @@ class CredentialStore:
         index, _ = self._read_index()
         if name not in index:
             raise CredentialError("Credential not found.", status=404)
+        # The name may have been made a platform Secret since it was indexed.
+        self._check_name(name)
         self._check_values(set_values)
         apps = normalise_apps(apps)
         seen_apps = list(index[name].get("apps") or [])
@@ -388,10 +409,13 @@ class CredentialStore:
                 data.pop(key, None)
             for key, value in set_values.items():
                 data[key] = base64.b64encode(value.encode()).decode()
-            if not any(not is_legacy_marker(k) for k in data):
+            user_keys = [k for k in data if not is_legacy_marker(k)]
+            if not user_keys:
                 raise CredentialError("A credential needs at least one key.")
-            if len(data) > MAX_KEYS:
+            if len(user_keys) > MAX_KEYS:
                 raise CredentialError(f"A credential can hold at most {MAX_KEYS} keys.")
+            # Stored values are base64; three quarters of that is the real size.
+            self._check_total([len(k) + len(v) * 3 // 4 for k, v in data.items()])
             secret.data = data
             secret.string_data = None
             self._core.replace_namespaced_secret(name, self._namespace, secret)
@@ -417,24 +441,19 @@ class CredentialStore:
 
         try:
             self._change_index(change)
-        except CredentialError as exc:
-            if values_changed and not exc.affected:
-                # The values are already saved; the apps using them still
-                # need a restart even though the rest of the save failed.
-                raise CredentialError(
-                    "The new values were saved, but the name, description and app list "
-                    "could not be. Open the credential and save those again.",
-                    status=exc.status, affected=seen_apps,
-                ) from exc
-            raise
         except Exception as exc:
-            if values_changed:
-                raise CredentialError(
-                    "The new values were saved, but the name, description and app list "
-                    "could not be. Open the credential and save those again.",
-                    status=502, affected=seen_apps,
-                ) from exc
-            raise
+            if not values_changed:
+                raise
+            # The values are already saved; every app using them needs a
+            # restart even though the rest of the save failed.
+            affected = self._bound_now(name, also=seen_apps)
+            if isinstance(exc, CredentialError) and exc.status == 409:
+                raise CredentialError(str(exc), status=409, affected=affected) from exc
+            raise CredentialError(
+                "The new values were saved, but the name, description and app list "
+                "could not be. Open the credential and save those again.",
+                status=getattr(exc, "status", None) or 502, affected=affected,
+            ) from exc
 
         before = replaced.get("apps", seen_apps)
         if values_changed:
@@ -466,9 +485,24 @@ class CredentialStore:
             raise CredentialError(
                 "The credential's values were deleted, but it could not be removed "
                 "from the list. Delete it again to finish.",
-                status=getattr(exc, "status", None) or 502, affected=seen_apps,
+                status=getattr(exc, "status", None) or 502,
+                affected=self._bound_now(name, also=seen_apps),
             ) from exc
         return sorted(set(seen_apps) | set(removed.get("apps", [])))
+
+    def _bound_now(self, name: str, also: list[str]) -> list[str]:
+        """Apps bound to *name* as the index stands now, plus *also*.
+
+        Used after a partial failure: someone may have bound another app
+        since this operation first read the index.
+        """
+        apps = set(also)
+        try:
+            index, _ = self._read_index()
+            apps.update((index.get(name) or {}).get("apps") or [])
+        except Exception:
+            pass
+        return sorted(apps)
 
     def is_managed(self, name: str) -> bool:
         """True if *name* is a credential in the index."""
