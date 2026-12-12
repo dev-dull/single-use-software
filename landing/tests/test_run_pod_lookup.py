@@ -253,3 +253,12 @@ def test_unusable_names_never_reach_the_lookup_or_its_cache(harness):
     for url in ("/run/a,b/app/proxy/", "/run/team/x%20in%20(y)/proxy/", "/run/.git/app/proxy/"):
         assert client.get(url).status_code == 503
     assert pods.finds == 0 and calls == [] and run_mod._run_pod_ips == {}
+
+
+def test_lookup_cache_is_bounded(harness, monkeypatch):
+    setup, live, calls, client = harness
+    setup(_Store(), _RunPods())
+    monkeypatch.setattr(run_mod, "_RUN_POD_CACHE_MAX_ENTRIES", 5)
+    for i in range(40):
+        client.get(f"/run/team/probe{i}/proxy/")
+    assert len(run_mod._run_pod_ips) <= 5

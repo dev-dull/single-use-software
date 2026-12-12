@@ -54,6 +54,7 @@ def _get_published_store() -> PublishedAppStore:
 # remembered more briefly, so a pod that has just started is picked up quickly.
 _RUN_POD_IP_TTL_SECONDS = 10.0
 _RUN_POD_MISS_TTL_SECONDS = 3.0
+_RUN_POD_CACHE_MAX_ENTRIES = 1024
 # (looked up at, a run pod exists, its IP if it has one yet)
 _run_pod_ips: dict[tuple[str, str], tuple[float, bool, str | None]] = {}
 
@@ -89,7 +90,16 @@ async def _run_pod_lookup(
         return None, None
     exists = pod_info is not None
     pod_ip = pod_info.get("pod_ip") if pod_info else None
-    _run_pod_ips[key] = (time.monotonic(), exists, pod_ip)
+    now = time.monotonic()
+    if len(_run_pod_ips) >= _RUN_POD_CACHE_MAX_ENTRIES:
+        # Any caller can ask about any well-formed name, so keep the cache
+        # bounded: drop what has expired, and everything if that isn't enough.
+        for stale in [k for k, v in _run_pod_ips.items()
+                      if now - v[0] >= _RUN_POD_IP_TTL_SECONDS]:
+            del _run_pod_ips[stale]
+        if len(_run_pod_ips) >= _RUN_POD_CACHE_MAX_ENTRIES:
+            _run_pod_ips.clear()
+    _run_pod_ips[key] = (now, exists, pod_ip)
     return exists, pod_ip
 
 
