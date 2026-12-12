@@ -269,13 +269,13 @@ async def run_proxy(
                     logger.info("Auto-creating run pod for %s/%s", team, app_slug)
                     # Reserved before the call: other requests run while it is
                     # in flight. create_run_pod releases it if it fails.
-                    mark_created(team, app_slug)
+                    reservation = mark_created(team, app_slug)
                     try:
                         await asyncio.to_thread(
                             mgr.create_run_pod, team=team, app_slug=app_slug, image=build_image
                         )
                     except Exception:
-                        unmark_created(team, app_slug)
+                        unmark_created(team, app_slug, reservation)
                         raise
                     _run_pod_ips.pop((team, app_slug), None)
 

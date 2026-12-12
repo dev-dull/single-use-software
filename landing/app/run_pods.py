@@ -28,13 +28,34 @@ RECENT_CREATE_SECONDS = 30.0
 _recent_creates: dict[tuple[str, str], float] = {}
 
 
-def mark_created(team: str, app_slug: str) -> None:
-    """Record that a run pod for this app is being created now."""
-    _recent_creates[(team, app_slug)] = time.monotonic()
+def mark_created(team: str, app_slug: str) -> tuple[float, float | None]:
+    """Record that a run pod for this app is being created now.
+
+    Returns a reservation to hand to ``unmark_created`` if the create fails.
+    """
+    key = (team, app_slug)
+    previous = _recent_creates.get(key)
+    stamp = time.monotonic()
+    if previous is not None and stamp <= previous:
+        stamp = previous + 1e-6  # keep reservations distinguishable
+    _recent_creates[key] = stamp
+    return stamp, previous
 
 
-def unmark_created(team: str, app_slug: str) -> None:
-    _recent_creates.pop((team, app_slug), None)
+def unmark_created(team: str, app_slug: str, reservation: tuple[float, float | None]) -> None:
+    """Withdraw a reservation after a failed create.
+
+    Only this attempt's mark is undone: if another create for the same app
+    has marked it since, that one's protection stays in place.
+    """
+    key = (team, app_slug)
+    stamp, previous = reservation
+    if _recent_creates.get(key) != stamp:
+        return
+    if previous is None:
+        del _recent_creates[key]
+    else:
+        _recent_creates[key] = previous
 
 
 def recently_created(team: str, app_slug: str) -> bool:
@@ -181,13 +202,13 @@ class RunPodManager:
         short = self._short_hash(team, app_slug)
         name = f"run-{team}-{app_slug}-{short}"
         manifest = self._pod_manifest(name, team, app_slug, image)
-        mark_created(team, app_slug)
+        reservation = mark_created(team, app_slug)
         try:
             pod = self._core.create_namespaced_pod(
                 namespace=self._namespace, body=manifest
             )
         except Exception:
-            unmark_created(team, app_slug)
+            unmark_created(team, app_slug, reservation)
             raise
         return self._pod_to_dict(pod)
 

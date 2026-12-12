@@ -125,3 +125,20 @@ def test_create_run_pod_marks_the_app_as_recently_created(monkeypatch):
         pass
     assert not run_pods_mod.recently_created("team", "other")
     run_pods_mod._recent_creates.clear()
+
+
+def test_failed_create_keeps_another_attempts_reservation():
+    run_pods_mod._recent_creates.clear()
+    a = run_pods_mod.mark_created("team", "app")      # viewer A, still creating
+    b = run_pods_mod.mark_created("team", "app")      # rollback B starts
+    run_pods_mod.unmark_created("team", "app", b)     # ... and fails
+    assert run_pods_mod.recently_created("team", "app")   # A is still protected
+    run_pods_mod.unmark_created("team", "app", a)     # A fails too
+    assert not run_pods_mod.recently_created("team", "app")
+
+    # The other order: A fails while B is still in flight.
+    a = run_pods_mod.mark_created("team", "app")
+    b = run_pods_mod.mark_created("team", "app")
+    run_pods_mod.unmark_created("team", "app", a)
+    assert run_pods_mod.recently_created("team", "app")
+    run_pods_mod._recent_creates.clear()
