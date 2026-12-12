@@ -230,3 +230,21 @@ def test_credentials_from_the_old_app_are_imported_unbound(store, core):
 def test_slugify():
     assert slugify("  Sales  Database! ") == "sales-database"
     assert len(slugify("x" * 100)) == 63
+
+
+def test_create_takes_the_secret_back_out_if_it_cannot_be_indexed(store, core):
+    store.create("One", "", {"A_KEY": "1"}, [])
+    core.conflicts = 99          # every index save now fails
+    with pytest.raises(CredentialError):
+        store.create("Two", "", {"A_KEY": "1"}, [])
+    assert "two" not in core.secrets
+    core.conflicts = 0
+    assert store.create("Two", "", {"A_KEY": "1"}, []) == "two"   # the name is usable again
+
+
+def test_index_entry_for_a_platform_secret_is_never_injected(store, core):
+    core.add_secret("sus-git-token", GIT_TOKEN="platform", OTHER="x")
+    core.configmaps[INDEX_CONFIGMAP] = {"version": 1, "data": {"index.json": json.dumps(
+        {"sus-git-token": {"display_name": "x", "description": "", "apps": ["a/b"]}})}}
+    assert store.for_app("a", "b") == []
+    assert env_for_app("a", "b", core=core, namespace="sus-workloads") == []

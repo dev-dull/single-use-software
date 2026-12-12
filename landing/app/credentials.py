@@ -260,8 +260,15 @@ class CredentialStore:
         app = f"{team}/{app_slug}"
         index, _ = self._read_index()
         bound = []
+        from .routes.secrets import _is_protected  # avoids an import cycle
+
         for name in sorted(index):
             if app not in (index[name].get("apps") or []):
+                continue
+            if _is_protected(name):
+                # The index is only written here, but never let it hand a
+                # platform Secret to an app.
+                logger.error("Ignoring index entry for platform Secret %s", name)
                 continue
             secret = self._read_secret(name)
             if secret is None:
@@ -329,7 +336,19 @@ class CredentialStore:
                 "apps": apps,
             }
 
-        self._change_index(add)
+        try:
+            self._change_index(add)
+        except Exception:
+            # Without an index entry the page can't show or delete the Secret,
+            # and the name could never be used again. Take it back out.
+            try:
+                self._core.delete_namespaced_secret(name, self._namespace)
+            except Exception as cleanup:
+                logger.error(
+                    "Secret %s was created but could not be indexed or removed (%s); "
+                    "delete it by hand", name, type(cleanup).__name__,
+                )
+            raise
         return name
 
     def update(
