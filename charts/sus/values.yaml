@@ -114,7 +114,8 @@ auth:
   # manage credentials (/setup, /api/secrets); every other logged-in user can
   # still build and run apps. Group names come from your identity provider
   # (for the bundled Authelia, each user's `groups` below).
-  # An empty list makes EVERY logged-in user an operator.
+  # An empty list makes EVERY logged-in user an operator. The group "default"
+  # cannot be used here: every user holds it.
   operatorGroups:
     - admins
   # -- Namespace your ingress controller runs in. A NetworkPolicy restricts the

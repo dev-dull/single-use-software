@@ -49,6 +49,10 @@ def test_ordinary_user_cannot_grant_groups(local):
 def test_self_registered_default_is_not_operator_even_if_default_is_an_operator_group(local, monkeypatch):
     provider, client = local
     monkeypatch.setattr(deps, "_operator_groups", frozenset({"default"}))
+    # An account from before this change, stored with a real "default" group.
+    provider.create_user("old", "pw-old", "Old", ["default"])
+    old_token = provider.authenticate("old", "pw-old")
+    assert client.get("/setup", cookies={"sus_session": old_token}).status_code == 403
     assert _register(client, "mallory").json()["groups"] == ["default"]
     token = provider.authenticate("mallory", "pw-mallory")
     assert client.get("/setup", cookies={"sus_session": token}).status_code == 403
@@ -69,6 +73,7 @@ def test_first_operator_is_created_from_the_command_line(local, monkeypatch, cap
     assert client.get("/setup", cookies={"sus_session": token}).status_code == 200
 
     monkeypatch.delenv("SUS_NEW_USER_PASSWORD")
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False, raising=False)
     assert cli.main(["nopass"]) == 1          # no terminal, no password
     monkeypatch.setenv("SUS_NEW_USER_PASSWORD", "x")
     assert cli.main(["root"]) == 1            # duplicate username

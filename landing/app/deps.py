@@ -23,12 +23,30 @@ _config = load_config()
 _identity_provider: IdentityProvider = create_identity_provider(_config)
 
 
+# The group every user holds: providers use it as the stand-in when an
+# identity comes with no groups.
+STAND_IN_GROUP = "default"
+
+
 def _parse_operator_groups(config: dict) -> frozenset[str]:
     """Read ``identity_options.operator_groups`` as a set of group names."""
     raw = (config.get("identity_options") or {}).get("operator_groups") or []
     if isinstance(raw, str):
         raw = raw.split(",")
-    return frozenset(str(g).strip() for g in raw if str(g).strip())
+    groups = {str(g).strip() for g in raw if str(g).strip()}
+    if STAND_IN_GROUP in groups:
+        # Every account without stated groups is shown as "default", and
+        # accounts that registered themselves were stored with it, so it can
+        # never tell an operator from anyone else.
+        logger.error(
+            "operator_groups contains %r, which every user holds; ignoring it. "
+            "Name a dedicated group for operators.", STAND_IN_GROUP,
+        )
+        groups.discard(STAND_IN_GROUP)
+        if not groups:
+            # Don't fall back to "every logged-in user is an operator".
+            groups.add("\x00no-operator-group-configured")
+    return frozenset(groups)
 
 
 _operator_groups: frozenset[str] = _parse_operator_groups(_config)
@@ -76,7 +94,7 @@ def is_operator(identity: UserIdentity, operator_groups: frozenset[str]) -> bool
     # A stand-in group (the provider stated none) is not proof of membership,
     # even if an operator group happens to share its name.
     asserted = (identity.groups or ()) if identity.groups_asserted else ()
-    return bool(operator_groups.intersection(asserted))
+    return bool((operator_groups - {STAND_IN_GROUP}).intersection(asserted))
 
 
 async def require_operator(
