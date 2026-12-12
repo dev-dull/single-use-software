@@ -54,6 +54,10 @@ def _is_protected(name: str) -> bool:
 
 
 def _protected_response() -> JSONResponse:
+    # Worth seeing in the log: in single-user and open-proxy modes this
+    # denylist is the only thing between a caller and the platform's own
+    # Secrets (#123).
+    logger.warning("Refused access to a platform-managed Secret through the secrets API")
     return JSONResponse(
         {"error": "Secret is platform-managed and not accessible via this API"},
         status_code=403,
