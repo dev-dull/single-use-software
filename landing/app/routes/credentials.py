@@ -187,7 +187,9 @@ async def credentials_page(request: Request, saved: str = "") -> HTMLResponse:
     return await _render_list(request, notice=notices.get(saved, ""))
 
 
-@router.post("/restart-pending", response_model=None)
+# Two path segments, so it can never be mistaken for a credential's own page
+# ("Restart Pending" is a valid credential name).
+@router.post("/pending/restart", response_model=None)
 async def credentials_restart_pending(request: Request):
     """Try again to restart the apps whose restart failed earlier."""
     apps = _pending_restarts()

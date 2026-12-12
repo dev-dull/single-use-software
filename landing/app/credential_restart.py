@@ -23,9 +23,10 @@ def _lock_for(app: str) -> threading.Lock:
         return _locks.setdefault(app, threading.Lock())
 
 
-# Apps whose restart failed and has not succeeded since. Kept in memory: it is
-# lost if the landing app restarts, and the page says so.
-_pending: set[str] = set()
+# Apps whose restart failed and has not succeeded since, with the image their
+# replacement should run (None if unknown). Kept in memory: it is lost if the
+# landing app restarts, and the page says so.
+_pending: dict[str, str | None] = {}
 _pending_guard = threading.Lock()
 
 
@@ -56,77 +57,89 @@ def restart_run_pods(apps: list[str]) -> list[str]:
     except Exception:
         logger.warning("Could not reach the cluster to restart apps", exc_info=True)
         with _pending_guard:
-            _pending.update(apps)
+            for app in apps:
+                _pending.setdefault(app, None)
         return list(apps)
 
     failed: list[str] = []
     for app in apps:
         team, _, app_slug = app.partition("/")
         with _lock_for(app):
+            with _pending_guard:
+                owed_image = _pending.get(app)
+            ok, image = False, owed_image
             try:
-                if not _restart_one(mgr, team, app_slug):
-                    failed.append(app)
+                ok, image = _restart_one(mgr, team, app_slug, owed_image)
             except Exception:
                 logger.warning("Could not restart %s after a credential change", app, exc_info=True)
-                failed.append(app)
             finally:
                 _forget_address(team, app_slug)
-    with _pending_guard:
-        _pending.difference_update(a for a in apps if a not in failed)
-        _pending.update(failed)
+                # Recorded while still holding this app's lock, so results
+                # are recorded in the order the restarts happened.
+                with _pending_guard:
+                    if ok:
+                        _pending.pop(app, None)
+                    else:
+                        _pending[app] = image or _pending.get(app)
+            if not ok:
+                failed.append(app)
     return failed
 
 
-def _restart_one(mgr, team: str, app_slug: str) -> bool:
+def _restart_one(mgr, team: str, app_slug: str, owed_image: str | None = None) -> tuple[bool, str | None]:
+    """Restart one app. Returns ``(succeeded, image)``; on failure *image* is
+    what the replacement should run when the restart is tried again.
+
+    *owed_image* is the image of a replacement that an earlier attempt
+    deleted the pod for but could not create.
+    """
     from .run_pods import recently_created
 
     app = f"{team}/{app_slug}"
-    pods = mgr.find_run_pods(team, app_slug)
+    # One budget for finding the pods. Each lookup's timeout bounds a silent
+    # connection, not a slow trickle of data, so the total can run a little over.
+    deadline = time.monotonic() + _IN_FLIGHT_WAIT_SECONDS
+    pods = mgr.find_run_pods(team, app_slug, timeout=_IN_FLIGHT_WAIT_SECONDS)
     if not pods and recently_created(team, app_slug):
         # A pod is on its way and may carry the old bindings.
-        deadline = time.monotonic() + _IN_FLIGHT_WAIT_SECONDS
         while not pods and time.monotonic() < deadline:
             time.sleep(0.5)
-            # Bounded by what is left of the wait, so a slow cluster cannot
-            # hold this app's lock (and the operator's save) much longer.
             pods = mgr.find_run_pods(
                 team, app_slug, timeout=max(deadline - time.monotonic(), 0.5)
             )
         if not pods:
             logger.warning("%s is starting but its pod did not appear; not restarted", app)
-            return False
-    if not pods:
-        return True  # nothing running; it starts with the new values on demand
+            return False, owed_image
+    if not pods and not owed_image:
+        return True, None  # nothing running; it starts with the new values on demand
 
     # Make sure the replacement can be given its credentials before taking
-    # the old pods away. Pod creation itself carries on without credentials
-    # when they can't be looked up, which is right for a first start but would
-    # here swap a working app for one with nothing, and call it a success.
+    # the old pods away.
     from .credentials import CredentialStore
 
     try:
         CredentialStore(core=mgr._core, namespace=mgr._namespace).for_app(team, app_slug)
     except Exception:
-        logger.warning("Could not look up credentials for %s; leaving it running as it is", app, exc_info=True)
-        return False
+        logger.warning("Could not look up credentials for %s; leaving it as it is", app, exc_info=True)
+        return False, owed_image
 
-    image = next((p.get("image") for p in pods if p.get("image")), None)
+    image = next((p.get("image") for p in pods if p.get("image")), None) or owed_image
     for pod in pods:
         mgr.delete_run_pod(pod["name"])
     if not image:
-        return True  # the run route starts one on the next request
+        return True, None  # the run route starts one on the next request
     try:
+        # Strict: if the credentials can't be read at this moment the create
+        # fails, rather than starting the app with none and calling it done.
         mgr.create_run_pod(team=team, app_slug=app_slug, image=image, strict_credentials=True)
     except Exception:
-        # The old pods are gone and the run route will start one on the next
-        # request, but with the default image: say so rather than report success.
         logger.warning(
             "Deleted the run pod of %s but could not start its replacement (image %s)",
             app, image, exc_info=True,
         )
-        return False
+        return False, image
     logger.info("Restarted %s after a credential change", app)
-    return True
+    return True, image
 
 
 def _forget_address(team: str, app_slug: str) -> None:

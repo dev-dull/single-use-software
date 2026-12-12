@@ -329,16 +329,16 @@ def test_apps_waiting_for_a_restart_are_shown_and_can_be_retried(env, monkeypatc
     client, _, _, restarted = env
     c = client()
     assert "have not been restarted" not in c.get("/credentials").text
-    restart_mod._pending.update({"sales/dashboard"})
+    restart_mod._pending["sales/dashboard"] = None
     assert "sales/dashboard" in c.get("/credentials").text
     assert "have not been restarted" in c.get("/credentials").text
 
-    r = c.post("/credentials/restart-pending")
+    r = c.post("/credentials/pending/restart")
     assert r.status_code == 200 and "Restarted: sales/dashboard" in r.text
     assert restarted == [["sales/dashboard"]]
 
     monkeypatch.setattr(restart_mod, "restart_run_pods", lambda apps: list(apps))
-    r = c.post("/credentials/restart-pending")
+    r = c.post("/credentials/pending/restart")
     assert r.status_code == 502 and "Still could not restart" in r.text
     restart_mod._pending.clear()
 
@@ -349,3 +349,11 @@ def test_edit_controls_name_the_key_they_affect(env):
     body = client().get("/credentials/thing").text
     assert 'aria-label="New value for DATABASE_URL"' in body
     assert 'aria-label="Remove DATABASE_URL"' in body
+
+
+def test_a_credential_can_be_named_restart_pending(env):
+    client, core, store, restarted = env
+    store.create("Restart Pending", "", {"A_KEY": "1"}, [])
+    r = client().post("/credentials/restart-pending", data={
+        "display_name": "Restart Pending", "key": ["A_KEY"], "value": ["2"]}, follow_redirects=False)
+    assert r.status_code == 303 and core.value("restart-pending", "A_KEY") == "2"

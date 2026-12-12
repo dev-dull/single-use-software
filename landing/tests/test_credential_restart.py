@@ -35,6 +35,13 @@ class _Mgr:
         return {"name": "run-new"}
 
 
+@pytest.fixture(autouse=True)
+def _no_leftover_pending():
+    restart._pending.clear()
+    yield
+    restart._pending.clear()
+
+
 @pytest.fixture
 def use(monkeypatch):
     monkeypatch.setattr(restart, "_IN_FLIGHT_WAIT_SECONDS", 1.2)
@@ -161,7 +168,7 @@ def test_replacement_is_created_strictly_and_in_flight_lookups_are_bounded(use):
     run_pods_mod.mark_created("a", "two")
     waiting = use(_Mgr(appear_after=2))
     restart.restart_run_pods(["a/two"])
-    assert waiting.timeouts[0] is None and all(0 < t <= 1.2 for t in waiting.timeouts[1:])
+    assert waiting.timeouts and all(0 < t <= 1.2 for t in waiting.timeouts)
 
 
 def test_failed_restarts_are_remembered_until_one_succeeds(use):
@@ -171,3 +178,34 @@ def test_failed_restarts_are_remembered_until_one_succeeds(use):
     use(_Mgr({("a", "one"): [{"name": "run-1", "image": "i"}]}))
     assert restart.restart_run_pods(restart.pending_restarts()) == []
     assert restart.pending_restarts() == []
+
+
+def test_retry_after_a_failed_replacement_uses_the_image_that_was_running(use):
+    use(_Mgr({("a", "one"): [{"name": "run-1", "image": "registry/app:v3"}]}, fail_create=True))
+    assert restart.restart_run_pods(["a/one"]) == ["a/one"]
+    # The pod is gone now. A retry must still start the version that was
+    # running, not report success with nothing created.
+    retry = use(_Mgr())
+    assert restart.restart_run_pods(restart.pending_restarts()) == []
+    assert retry.created == [("a", "one", "registry/app:v3")]
+    assert restart.pending_restarts() == []
+
+
+def test_results_are_recorded_in_the_order_restarts_happen(use):
+    import threading
+
+    first_done = threading.Event()
+
+    class _SecondFails(_Mgr):
+        calls = 0
+
+        def find_run_pods(self, team, app_slug, timeout=None):
+            _SecondFails.calls += 1
+            if _SecondFails.calls == 2:
+                raise RuntimeError("cluster hiccup")
+            return []
+
+    use(_SecondFails())
+    assert restart.restart_run_pods(["a/one"]) == []           # succeeds first
+    assert restart.restart_run_pods(["a/one"]) == ["a/one"]    # then a later one fails
+    assert restart.pending_restarts() == ["a/one"]             # and stays recorded

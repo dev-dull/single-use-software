@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import secrets as _secrets
+import threading
 from typing import Any
 
 from kubernetes import client, config
@@ -74,6 +75,11 @@ class CredentialError(Exception):
         # Apps whose pods must still be restarted although the operation
         # failed part-way (for example the values changed but the index did not).
         self.affected = list(affected or [])
+
+
+def _decoded_len(b64: str) -> int:
+    """How many bytes a base64 string decodes to, without decoding it."""
+    return len(b64) * 3 // 4 - b64.count("=", -2)
 
 
 def _uid_of(secret: Any) -> str:
@@ -146,6 +152,21 @@ def normalise_apps(apps: list[str]) -> list[str]:
 
 def _b64url_decode(text: str) -> str:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode()
+
+
+# One change to a credential at a time (the landing app is a single process).
+# Without it two saves can interleave so that one's values end up under the
+# other's app list, with both reporting success.
+_name_locks: dict[str, threading.Lock] = {}
+_name_locks_guard = threading.Lock()
+
+
+def _name_lock(name: str) -> threading.Lock:
+    with _name_locks_guard:
+        if len(_name_locks) > 4096:
+            for key in [k for k, lock in _name_locks.items() if not lock.locked()]:
+                del _name_locks[key]
+        return _name_locks.setdefault(name, threading.Lock())
 
 
 class CredentialStore:
@@ -385,7 +406,14 @@ class CredentialStore:
             # Without an index entry the page can't show or delete the Secret,
             # and the name could never be used again. Take it back out.
             try:
-                self._core.delete_namespaced_secret(name, self._namespace)
+                # Only the Secret made above: something else may have taken
+                # the name while it was unindexed.
+                uid = _uid_of(created) or None
+                self._core.delete_namespaced_secret(
+                    name, self._namespace,
+                    body=client.V1DeleteOptions(
+                        preconditions=client.V1Preconditions(uid=uid)) if uid else None,
+                )
             except Exception as cleanup:
                 logger.error(
                     "Secret %s was created but could not be indexed or removed (%s); "
@@ -394,7 +422,12 @@ class CredentialStore:
             raise
         return name
 
-    def update(
+    def update(self, name: str, *args, **kwargs) -> list[str]:
+        """Change a credential (see ``_update``), one change to it at a time."""
+        with _name_lock(name):
+            return self._update(name, *args, **kwargs)
+
+    def _update(
         self,
         name: str,
         display_name: str,
@@ -446,7 +479,7 @@ class CredentialStore:
             if len(user_keys) > MAX_KEYS:
                 raise CredentialError(f"A credential can hold at most {MAX_KEYS} keys.")
             # Stored values are base64; three quarters of that is the real size.
-            self._check_total([len(k) + len(v) * 3 // 4 for k, v in data.items()])
+            self._check_total([len(k) + _decoded_len(v) for k, v in data.items()])
             secret.data = data
             secret.string_data = None
             try:
@@ -501,6 +534,11 @@ class CredentialStore:
         return sorted(set(before) ^ set(apps))
 
     def delete(self, name: str, expected_id: str | None = None) -> list[str]:
+        """Delete a credential (see ``_delete``), one change to it at a time."""
+        with _name_lock(name):
+            return self._delete(name, expected_id)
+
+    def _delete(self, name: str, expected_id: str | None = None) -> list[str]:
         """Delete a credential. Returns the apps that were using it.
 
         With *expected_id*, a delete that arrives after the credential was
@@ -513,6 +551,9 @@ class CredentialStore:
         self._check_name(name)
         seen_apps = list(index[name].get("apps") or [])
         uid = index[name].get("secret_uid") or None
+        # The entry being deleted, whether or not the form named it: the
+        # index removal below must not take out a newer one.
+        deleting_id = index[name].get("id", "")
         try:
             # With the uid as a precondition the cluster refuses to delete a
             # different Secret that has taken this name since.
@@ -535,7 +576,7 @@ class CredentialStore:
             entry = idx.get(name)
             if entry is None:
                 return
-            if expected_id is not None and entry.get("id", "") != expected_id:
+            if entry.get("id", "") != deleting_id:
                 # Someone has already made a new credential with this name.
                 return
             removed["apps"] = list(entry.get("apps") or [])

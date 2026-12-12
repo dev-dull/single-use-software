@@ -156,7 +156,8 @@ class RunPodManager:
                             ),
                         ]
                         # Credentials an operator has allowed this app to use.
-                        + env_for_app(team, app_slug, core=self._core, namespace=self._namespace),
+                        + env_for_app(team, app_slug, core=self._core, namespace=self._namespace,
+                                      strict=strict_credentials),
                         resources=client.V1ResourceRequirements(
                             requests={
                                 "cpu": self._cpu_request,

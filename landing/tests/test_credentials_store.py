@@ -264,7 +264,7 @@ def test_restart_set_comes_from_the_bindings_the_save_replaced(store, core):
         calls["n"] += 1
         result = real_read()
         if calls["n"] == 1:      # after this save's first look, another save lands
-            CredentialStore(core=core, namespace="sus-workloads").update(
+            CredentialStore(core=core, namespace="sus-workloads")._update(
                 "thing", "Thing", "", {}, [], ["a/started"])
         return result
 
@@ -283,7 +283,7 @@ def test_edit_does_not_bring_back_a_credential_deleted_meanwhile(store, core):
         calls["n"] += 1
         result = real_read()
         if calls["n"] == 1:
-            CredentialStore(core=core, namespace="sus-workloads").delete("thing")
+            CredentialStore(core=core, namespace="sus-workloads")._delete("thing")
         return result
 
     store._read_index = read_then_someone_else_deletes
@@ -369,7 +369,7 @@ def test_partial_failure_restarts_apps_bound_since_the_form_was_opened(store, co
         calls["n"] += 1
         result = real_read()
         if calls["n"] == 1:      # another operator binds an app, which starts
-            CredentialStore(core=core, namespace="sus-workloads").update(
+            CredentialStore(core=core, namespace="sus-workloads")._update(
                 "thing", "Thing", "", {}, [], ["a/late"])
             core.conflicts = 99  # ... and then this save's index write fails
         return result
@@ -446,3 +446,79 @@ def test_strict_lookup_raises_instead_of_starting_without_credentials(core):
 
     with pytest.raises(ApiException):
         env_for_app("a", "b", core=Broken(), namespace="ns", strict=True)
+
+
+def test_size_check_counts_real_bytes_not_base64_padding(store, core):
+    from app.credentials import MAX_TOTAL_BYTES, _decoded_len
+    import base64 as b64
+
+    for n in (0, 1, 2, 3, 4, 5, 100):
+        assert _decoded_len(b64.b64encode(b"x" * n).decode()) == n
+    size = MAX_TOTAL_BYTES // 12 - 2
+    values = {f"K{i}": "x" * size for i in range(10)} | {"KA": "x" * size, "KB": "x" * size}
+    store.create("Full", "", values, [])                      # exactly at the limit
+    store.update("full", "Full", "", {"K0": "y" * size}, [], [])   # same size: still fits
+    assert core.value("full", "K0") == "y" * size
+
+
+def test_failed_create_does_not_delete_a_different_secret_that_took_the_name(store, core):
+    store.create("One", "", {"A_KEY": "1"}, [])
+    real_create = core.create_namespaced_secret
+
+    def create_then_swapped(namespace, body):
+        created = real_create(namespace, body)
+        del core.secrets["two"]
+        core.add_secret("two", A_KEY="someone-elses")       # a different Secret, same name
+        core.conflicts = 99                                  # and the index write fails
+        return created
+
+    core.create_namespaced_secret = create_then_swapped
+    with pytest.raises(CredentialError):
+        store.create("Two", "", {"A_KEY": "1"}, [])
+    assert core.value("two", "A_KEY") == "someone-elses"
+
+
+def test_delete_without_a_form_id_still_leaves_a_newer_credential_alone(store, core):
+    store.create("Thing", "", {"A_KEY": "first"}, [])
+    real_delete = core.delete_namespaced_secret
+
+    def delete_then_recreated(name, namespace, body=None):
+        real_delete(name, namespace, body)
+        # Before this delete reaches the index, another request removes the
+        # entry and the operator makes a new credential with the same name.
+        other = CredentialStore(core=core, namespace="sus-workloads")
+        other._change_index(lambda idx: idx.pop("thing", None))
+        core.delete_namespaced_secret = real_delete
+        other.create("Thing", "", {"A_KEY": "second"}, ["a/new"])
+
+    core.delete_namespaced_secret = delete_then_recreated
+    store._delete("thing")                 # no expected_id, as from an old page
+    assert core.value("thing", "A_KEY") == "second"
+    assert store.get("thing")["apps"] == ["a/new"]
+
+
+def test_two_saves_of_one_credential_do_not_interleave(store, core):
+    import threading
+    import time
+
+    store.create("Thing", "", {"A_KEY": "1"}, [])
+    inside = {"now": 0, "max": 0}
+    real_read = core.read_namespaced_secret
+
+    def slow_read(name, namespace):
+        inside["now"] += 1
+        inside["max"] = max(inside["max"], inside["now"])
+        time.sleep(0.05)
+        inside["now"] -= 1
+        return real_read(name, namespace)
+
+    core.read_namespaced_secret = slow_read
+    threads = [
+        threading.Thread(target=store.update, args=("thing", "Thing", "", {"A_KEY": str(i)}, [], [f"a/app{i}"]))
+        for i in range(4)
+    ]
+    [t.start() for t in threads]; [t.join(10) for t in threads]
+    assert inside["max"] == 1
+    # Whichever save was last, its values and its app list ended up together.
+    winner = core.value("thing", "A_KEY")
+    assert store.get("thing")["apps"] == [f"a/app{winner}"]
