@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 from datetime import datetime, timezone
 
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
+
+logger = logging.getLogger(__name__)
+
+# A pod in one of these phases never runs again.
+_TERMINAL_PHASES = ("Succeeded", "Failed")
 
 
 class RunPodManager:
@@ -124,6 +130,21 @@ class RunPodManager:
             "labels": pod.metadata.labels or {},
         }
 
+    @staticmethod
+    def _why_finished(pod: client.V1Pod) -> str:
+        """A short description of why a pod stopped, for the log."""
+        status = pod.status
+        parts = []
+        if getattr(status, "reason", None):
+            parts.append(f"reason {status.reason}")
+        for cs in getattr(status, "container_statuses", None) or []:
+            term = getattr(getattr(cs, "state", None), "terminated", None)
+            if term:
+                parts.append(
+                    f"container {cs.name}: {term.reason}, exit code {term.exit_code}"
+                )
+        return "; ".join(parts) or "no detail recorded"
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -151,7 +172,16 @@ class RunPodManager:
             raise
 
     def find_run_pod(self, team: str, app_slug: str) -> dict | None:
-        """Find an existing run pod for this app by label selector."""
+        """Find the usable run pod for this app by label selector.
+
+        A pod that has finished (``Succeeded`` / ``Failed``, e.g. after a
+        node shutdown) never runs again, and nothing replaces a bare pod.
+        Such pods are deleted here and reported as absent, so the caller
+        creates a fresh one instead of waiting on it forever (#146). Pods
+        already being deleted are skipped too.
+
+        If several pods match, one that is running and has an IP wins.
+        """
         label_selector = (
             f"app.kubernetes.io/component=run,"
             f"sus.dev/team={team},"
@@ -161,10 +191,33 @@ class RunPodManager:
             namespace=self._namespace,
             label_selector=label_selector,
         )
-        if not pods.items:
+        usable = []
+        for pod in pods.items:
+            if pod.metadata.deletion_timestamp:
+                continue
+            phase = pod.status.phase if pod.status else None
+            if phase in _TERMINAL_PHASES:
+                # The pod's own record of why it stopped goes with it, so
+                # keep that in the log.
+                logger.warning(
+                    "Deleting finished run pod %s (phase %s, %s)",
+                    pod.metadata.name, phase, self._why_finished(pod),
+                )
+                try:
+                    self.delete_run_pod(pod.metadata.name)
+                except Exception:
+                    logger.warning(
+                        "Could not delete finished run pod %s", pod.metadata.name,
+                        exc_info=True,
+                    )
+                continue
+            usable.append(self._pod_to_dict(pod))
+        if not usable:
             return None
-        # Return the first match (there should be at most one).
-        return self._pod_to_dict(pods.items[0])
+        for info in usable:
+            if info["phase"] == "Running" and info["pod_ip"]:
+                return info
+        return usable[0]
 
     def delete_run_pod(self, pod_name: str) -> None:
         """Delete a run pod by name."""
