@@ -67,6 +67,18 @@ def _is_guest(identity: UserIdentity) -> bool:
     return identity.id == "guest" or "guest" in (identity.groups or ())
 
 
+def is_operator(identity: UserIdentity, operator_groups: frozenset[str]) -> bool:
+    """True if *identity* is an operator under the configured groups."""
+    if _is_guest(identity):
+        return False
+    if not operator_groups:
+        return True
+    # A stand-in group (the provider stated none) is not proof of membership,
+    # even if an operator group happens to share its name.
+    asserted = (identity.groups or ()) if identity.groups_asserted else ()
+    return bool(operator_groups.intersection(asserted))
+
+
 async def require_operator(
     request: Request,
     identity: UserIdentity = Depends(resolve_identity),
@@ -90,10 +102,7 @@ async def require_operator(
         raise HTTPException(
             status_code=403, detail="operator authentication required"
         )
-    # A stand-in group (the provider stated none) is not proof of membership,
-    # even if an operator group happens to share its name.
-    asserted = (identity.groups or ()) if identity.groups_asserted else ()
-    if operator_groups and not operator_groups.intersection(asserted):
+    if not is_operator(identity, operator_groups):
         _log_denied(request, identity, "not in an operator group")
         raise HTTPException(
             status_code=403,
