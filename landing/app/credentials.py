@@ -19,6 +19,7 @@ import os
 import re
 import secrets as _secrets
 import threading
+import zlib
 from typing import Any
 
 from kubernetes import client, config
@@ -157,16 +158,13 @@ def _b64url_decode(text: str) -> str:
 # One change to a credential at a time (the landing app is a single process).
 # Without it two saves can interleave so that one's values end up under the
 # other's app list, with both reporting success.
-_name_locks: dict[str, threading.Lock] = {}
-_name_locks_guard = threading.Lock()
+# A fixed set of locks, picked by name. Nothing is ever removed, so the same
+# name always gets the same lock; two names sharing one only costs a wait.
+_NAME_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 
 def _name_lock(name: str) -> threading.Lock:
-    with _name_locks_guard:
-        if len(_name_locks) > 4096:
-            for key in [k for k, lock in _name_locks.items() if not lock.locked()]:
-                del _name_locks[key]
-        return _name_locks.setdefault(name, threading.Lock())
+    return _NAME_LOCKS[zlib.crc32(name.encode()) % len(_NAME_LOCKS)]
 
 
 class CredentialStore:

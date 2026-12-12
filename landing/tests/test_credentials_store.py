@@ -522,3 +522,12 @@ def test_two_saves_of_one_credential_do_not_interleave(store, core):
     # Whichever save was last, its values and its app list ended up together.
     winner = core.value("thing", "A_KEY")
     assert store.get("thing")["apps"] == [f"a/app{winner}"]
+
+
+def test_a_name_always_maps_to_the_same_lock():
+    from app.credentials import _name_lock
+
+    assert _name_lock("thing") is _name_lock("thing")
+    for i in range(10000):          # many other names never change that
+        _name_lock(f"other-{i}")
+    assert _name_lock("thing") is _name_lock("thing")

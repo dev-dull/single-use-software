@@ -124,8 +124,15 @@ def _restart_one(mgr, team: str, app_slug: str, owed_image: str | None = None) -
         return False, owed_image
 
     image = next((p.get("image") for p in pods if p.get("image")), None) or owed_image
-    for pod in pods:
-        mgr.delete_run_pod(pod["name"])
+    try:
+        for pod in pods:
+            mgr.delete_run_pod(pod["name"])
+    except Exception:
+        # A delete can take effect even though its answer was an error, and
+        # some pods may already be gone. Keep the image so a retry starts the
+        # right version instead of finding nothing and calling it done.
+        logger.warning("Could not delete every run pod of %s", app, exc_info=True)
+        return False, image
     if not image:
         return True, None  # the run route starts one on the next request
     try:

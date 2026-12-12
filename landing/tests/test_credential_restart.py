@@ -209,3 +209,12 @@ def test_results_are_recorded_in_the_order_restarts_happen(use):
     assert restart.restart_run_pods(["a/one"]) == []           # succeeds first
     assert restart.restart_run_pods(["a/one"]) == ["a/one"]    # then a later one fails
     assert restart.pending_restarts() == ["a/one"]             # and stays recorded
+
+
+def test_image_is_kept_when_a_delete_raises_so_the_retry_starts_that_version(use):
+    use(_Mgr({("a", "one"): [{"name": "run-1", "image": "registry/app:v3"}]}, fail_delete=True))
+    assert restart.restart_run_pods(["a/one"]) == ["a/one"]
+    # The delete did take effect after all; nothing is running on the retry.
+    retry = use(_Mgr())
+    assert restart.restart_run_pods(restart.pending_restarts()) == []
+    assert retry.created == [("a", "one", "registry/app:v3")]
