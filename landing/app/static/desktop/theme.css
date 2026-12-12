@@ -121,10 +121,12 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* When a platform page is framed inside a desktop window, blend into the
-   window's panel instead of painting its own wallpaper. (desktop.js adds
-   .sus-embedded to the framed document.) */
-.sus-embedded body { background: transparent; }
+/* When a platform page is framed inside a desktop window, paint the window's
+   panel colour instead of its own wallpaper. (desktop.js adds .sus-embedded to
+   the framed document.) It must be opaque: the window's iframe has a white
+   backdrop for apps that assume one, and a transparent body would put
+   dark-theme text on it. */
+.sus-embedded body { background: var(--panel-solid); }
 
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
