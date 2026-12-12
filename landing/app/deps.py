@@ -23,6 +23,9 @@ _config = load_config()
 _identity_provider: IdentityProvider = create_identity_provider(_config)
 
 
+# Stands in for "no usable operator group": nobody can hold it.
+_NO_OPERATOR_GROUP = "\x00no-operator-group-configured"
+
 # The group every user holds: providers use it as the stand-in when an
 # identity comes with no groups.
 STAND_IN_GROUP = "default"
@@ -45,7 +48,7 @@ def _parse_operator_groups(config: dict) -> frozenset[str]:
         groups.discard(STAND_IN_GROUP)
         if not groups:
             # Don't fall back to "every logged-in user is an operator".
-            groups.add("\x00no-operator-group-configured")
+            groups.add(_NO_OPERATOR_GROUP)
     return frozenset(groups)
 
 
@@ -124,12 +127,22 @@ async def require_operator(
         _log_denied(request, identity, "not in an operator group")
         raise HTTPException(
             status_code=403,
-            detail=(
-                "operator access required: your account is not in an operator "
-                "group (" + ", ".join(sorted(operator_groups)) + ")"
-            ),
+            detail=_not_operator_detail(operator_groups),
         )
     return identity
+
+
+def _not_operator_detail(operator_groups: frozenset[str]) -> str:
+    names = sorted(operator_groups - {_NO_OPERATOR_GROUP})
+    if not names:
+        return (
+            "operator access required: no usable operator group is configured. "
+            "Ask whoever runs this SUS to set one."
+        )
+    return (
+        "operator access required: your account is not in an operator "
+        "group (" + ", ".join(names) + ")"
+    )
 
 
 def _log_denied(request: Request, identity: UserIdentity, reason: str) -> None:

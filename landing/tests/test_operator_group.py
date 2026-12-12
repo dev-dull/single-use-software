@@ -104,3 +104,16 @@ def test_default_is_dropped_from_configured_operator_groups(caplog):
     assert only and "default" not in only
     assert not deps.is_operator(_USER, only) and not deps.is_operator(_ADMIN, only)
     assert any("ignoring it" in r.getMessage() for r in caplog.records)
+
+
+def test_message_for_an_unusable_configuration_has_no_placeholder(client):
+    only_default = deps._parse_operator_groups({"identity_options": {"operator_groups": ["default"]}})
+    r = client(_ADMIN, only_default).get(_PROBE)
+    assert r.status_code == 403 and "no usable operator group" in r.text
+    assert "\\u0000" not in r.text and "no-operator-group-configured" not in r.text
+
+
+def test_protected_secret_refusals_are_logged(client, caplog):
+    with caplog.at_level(logging.WARNING, logger="app.routes.secrets"):
+        client(_ADMIN, ["admins"]).get(_PROBE)
+    assert any("platform-managed Secret" in r.getMessage() for r in caplog.records)
