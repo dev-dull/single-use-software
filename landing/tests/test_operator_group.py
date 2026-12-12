@@ -87,7 +87,20 @@ def test_stand_in_group_is_not_membership(client):
     nobody = UserIdentity(id="carol", display_name="Carol", groups=["default"], groups_asserted=False)
     r = client(nobody, ["default"]).get(_PROBE)
     assert r.status_code == 403 and "not in an operator group" in r.text
-    # A provider that really asserts "default" is believed.
-    assert _passes_gate(client(_USER, ["default"]).get(_PROBE))
+    # "default" never makes an operator, even when a provider states it:
+    # every user holds it (and older self-registered accounts stored it).
+    assert client(_USER, ["default"]).get(_PROBE).status_code == 403
+    assert _passes_gate(client(_ADMIN, ["default", "admins"]).get(_PROBE))
     # With no operator groups configured the stand-in changes nothing.
     assert _passes_gate(client(nobody, []).get(_PROBE))
+
+
+def test_default_is_dropped_from_configured_operator_groups(caplog):
+    with caplog.at_level(logging.ERROR, logger="app.deps"):
+        both = deps._parse_operator_groups({"identity_options": {"operator_groups": ["default", "admins"]}})
+        only = deps._parse_operator_groups({"identity_options": {"operator_groups": ["default"]}})
+    assert both == {"admins"}
+    # Not empty: an empty set would make every logged-in user an operator.
+    assert only and "default" not in only
+    assert not deps.is_operator(_USER, only) and not deps.is_operator(_ADMIN, only)
+    assert any("ignoring it" in r.getMessage() for r in caplog.records)
