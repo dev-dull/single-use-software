@@ -53,11 +53,15 @@ def _is_protected(name: str) -> bool:
     return name in _protected_secrets()
 
 
-def _protected_response() -> JSONResponse:
+def _protected_response(request: Request, name: str) -> JSONResponse:
     # Worth seeing in the log: in single-user and open-proxy modes this
     # denylist is the only thing between a caller and the platform's own
     # Secrets (#123).
-    logger.warning("Refused access to a platform-managed Secret through the secrets API")
+    peer = request.client.host if request.client else "unknown"
+    logger.warning(
+        "Refused access to platform-managed Secret %r: %s %s from %s",
+        name, request.method, request.url.path, peer,
+    )
     return JSONResponse(
         {"error": "Secret is platform-managed and not accessible via this API"},
         status_code=403,
@@ -101,14 +105,14 @@ async def list_secrets() -> JSONResponse:
 
 
 @router.get("/{name}")
-async def get_secret(name: str, values: bool = False) -> JSONResponse:
+async def get_secret(request: Request, name: str, values: bool = False) -> JSONResponse:
     """Get a secret's metadata and optionally its values.
 
     Pass ?values=true to include decoded secret values.
     By default only key names are returned.
     """
     if _is_protected(name):
-        return _protected_response()
+        return _protected_response(request, name)
     try:
         core = _get_core()
         secret = core.read_namespaced_secret(name, _namespace())
@@ -140,7 +144,7 @@ async def create_secret(request: Request) -> JSONResponse:
         if not name:
             return JSONResponse({"error": "Name is required"}, status_code=400)
         if _is_protected(name):
-            return _protected_response()
+            return _protected_response(request, name)
         if not data:
             return JSONResponse({"error": "At least one key-value pair is required"}, status_code=400)
 
@@ -163,7 +167,7 @@ async def create_secret(request: Request) -> JSONResponse:
 async def update_secret(name: str, request: Request) -> JSONResponse:
     """Update a secret's data. Body: {"data": {"KEY": "value"}}"""
     if _is_protected(name):
-        return _protected_response()
+        return _protected_response(request, name)
     try:
         body = await request.json()
         data = body.get("data", {})
@@ -187,10 +191,10 @@ async def update_secret(name: str, request: Request) -> JSONResponse:
 
 
 @router.delete("/{name}")
-async def delete_secret(name: str) -> JSONResponse:
+async def delete_secret(request: Request, name: str) -> JSONResponse:
     """Delete a secret."""
     if _is_protected(name):
-        return _protected_response()
+        return _protected_response(request, name)
     try:
         core = _get_core()
         core.delete_namespaced_secret(name, _namespace())
