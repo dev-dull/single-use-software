@@ -51,7 +51,9 @@ async def login(request: Request) -> JSONResponse:
         {
             "id": str(row["id"]),
             "display_name": row["display_name"],
-            "groups": _json.loads(row["groups"]),
+            # As /auth/me reports them: an account with no stored groups
+            # shows the stand-in group.
+            "groups": _json.loads(row["groups"]) or ["default"],
         }
     )
     response.set_cookie(
@@ -109,7 +111,20 @@ async def register(request: Request) -> JSONResponse:
     username: str = body.get("username", "")
     password: str = body.get("password", "")
     display_name: str = body.get("display_name", username)
-    groups: list[str] = body.get("groups", ["default"])
+
+    # Groups decide who is an operator, so a new account only gets the groups
+    # asked for when an operator is the one creating it. Anyone else,
+    # including someone registering themselves, gets no memberships at all
+    # (shown as the stand-in "default", which never makes an operator).
+    # The first operator is created with ``python -m app.create_user``.
+    from ..deps import get_operator_groups, is_operator
+
+    caller = await provider.resolve(request)
+    requested = body.get("groups")
+    if requested and is_operator(caller, get_operator_groups()):
+        groups = [str(g) for g in requested]
+    else:
+        groups = []
 
     if not username or not password:
         return JSONResponse(

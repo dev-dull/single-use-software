@@ -110,6 +110,14 @@ auth:
   # For k3s/k3d this is typically the cluster pod CIDR, e.g. ["10.42.0.0/16"].
   # Leave empty ONLY for testing — an empty list trusts headers from any source.
   trustedProxies: []
+  # -- Groups whose members are operators. Only operators can open Setup and
+  # manage credentials (/setup, /api/secrets); every other logged-in user can
+  # still build and run apps. Group names come from your identity provider
+  # (for the bundled Authelia, each user's `groups` below).
+  # An empty list makes EVERY logged-in user an operator. The group "default"
+  # cannot be used here: every user holds it.
+  operatorGroups:
+    - admins
   # -- Namespace your ingress controller runs in. A NetworkPolicy restricts the
   # landing pod so identity-bearing UI traffic can only arrive from here.
   # k3s/k3d Traefik = kube-system; nginx-ingress = ingress-nginx.

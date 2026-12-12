@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from starlette.requests import Request
 
@@ -26,6 +26,10 @@ class UserIdentity:
     id: str
     display_name: str
     groups: Optional[Sequence[str]] = field(default_factory=list)
+    # False when the identity provider stated no groups and ``groups`` holds
+    # the stand-in ("default") used for ordinary app access. A stand-in must
+    # never count as membership of an operator group.
+    groups_asserted: bool = True
 
 
 class IdentityProvider(abc.ABC):
@@ -66,8 +70,8 @@ class ProxyHeaderProvider(IdentityProvider):
     - ``Remote-Name`` -- display name
     - ``Remote-Groups`` -- comma-separated group list
 
-    The ``X-Forwarded-*`` variants are accepted as a fallback for proxies
-    that use that naming (oauth2-proxy, etc.).
+    For proxies that use the ``X-Forwarded-*`` naming (oauth2-proxy, etc.)
+    set ``header_style="forwarded"``. Only one family is read at a time.
 
     Security: these headers are only trustworthy when they came from the
     forward-auth proxy. Any client — including a semi-untrusted build/run
@@ -80,19 +84,36 @@ class ProxyHeaderProvider(IdentityProvider):
     from ``X-Forwarded-For``.
     """
 
-    # Header names in preference order: Authelia's Remote-* first, then the
-    # X-Forwarded-* fallback.
-    _USER_HEADERS = ("Remote-User", "Remote-Email",
-                     "X-Forwarded-User", "X-Forwarded-Email")
-    _NAME_HEADERS = ("Remote-Name", "X-Forwarded-Name")
-    _GROUPS_HEADERS = ("Remote-Groups", "X-Forwarded-Groups")
+    # One header family per deployment, chosen by ``header_style``. Fields are
+    # never mixed across families: the forward-auth rule overwrites only the
+    # family it uses, so a header from the other one is whatever the client
+    # sent. Reading it as a fallback would let a user with no groups claim
+    # any group, and groups decide who is an operator (#123).
+    _HEADER_FAMILIES = {
+        "remote": {
+            "user": ("Remote-User", "Remote-Email"),
+            "name": ("Remote-Name",),
+            "groups": ("Remote-Groups",),
+        },
+        "forwarded": {
+            "user": ("X-Forwarded-User", "X-Forwarded-Email"),
+            "name": ("X-Forwarded-Name",),
+            "groups": ("X-Forwarded-Groups",),
+        },
+    }
 
     def __init__(
         self,
         trusted_proxies: Optional[Sequence[str]] = None,
         header_style: str = "remote",
     ) -> None:
+        if header_style not in self._HEADER_FAMILIES:
+            raise ValueError(
+                f"Unknown header_style {header_style!r}; use one of "
+                + ", ".join(sorted(self._HEADER_FAMILIES))
+            )
         self._header_style = header_style
+        self._headers = self._HEADER_FAMILIES[header_style]
         self._trusted_networks: list[ipaddress._BaseNetwork] = []
         for entry in trusted_proxies or []:
             try:
@@ -106,6 +127,7 @@ class ProxyHeaderProvider(IdentityProvider):
                     "Ignoring invalid trusted_proxies entry: %r", entry
                 )
         self._warned_open = False
+        self._warned_family = False
 
     @staticmethod
     def _guest() -> UserIdentity:
@@ -136,6 +158,25 @@ class ProxyHeaderProvider(IdentityProvider):
             return False
         return any(peer in net for net in self._trusted_networks)
 
+    def _warn_if_other_family(self, request: Request) -> None:
+        """Say so, once, when a trusted proxy sends the other header family.
+
+        That is a deployment whose proxy and ``header_style`` disagree: every
+        user would silently become a guest.
+        """
+        if self._warned_family:
+            return
+        for style, headers in self._HEADER_FAMILIES.items():
+            if style != self._header_style and self._first_header(request, headers["user"]):
+                logger.warning(
+                    "A trusted proxy sent %s identity headers but header_style is %r, "
+                    "so the request is treated as a guest. Set "
+                    "identity_options.header_style to %r if that is your proxy's naming.",
+                    style, self._header_style, style,
+                )
+                self._warned_family = True
+                return
+
     @staticmethod
     def _first_header(request: Request, names: Sequence[str]) -> Optional[str]:
         for name in names:
@@ -150,18 +191,20 @@ class ProxyHeaderProvider(IdentityProvider):
         if not self._peer_trusted(request):
             return self._guest()
 
-        user_id = self._first_header(request, self._USER_HEADERS)
+        user_id = self._first_header(request, self._headers["user"])
         if not user_id:
+            self._warn_if_other_family(request)
             return self._guest()
 
-        display_name = self._first_header(request, self._NAME_HEADERS) or user_id
-        groups_header = self._first_header(request, self._GROUPS_HEADERS) or "default"
+        display_name = self._first_header(request, self._headers["name"]) or user_id
+        groups_header = self._first_header(request, self._headers["groups"]) or ""
         groups = [g.strip() for g in groups_header.split(",") if g.strip()]
 
         return UserIdentity(
             id=user_id,
             display_name=display_name,
             groups=groups if groups else ["default"],
+            groups_asserted=bool(groups),
         )
 
 
@@ -253,10 +296,17 @@ class LocalDatabaseProvider(IdentityProvider):
                 id="guest", display_name="Guest", groups=["guest"]
             )
 
+        return self._identity(row["id"], row["display_name"], json.loads(row["groups"]))
+
+    @staticmethod
+    def _identity(user_id: Any, display_name: str, stored_groups: list[str]) -> UserIdentity:
+        """An account with no stored groups gets the stand-in "default", which
+        gives ordinary app access but never counts as operator membership."""
         return UserIdentity(
-            id=str(row["id"]),
-            display_name=row["display_name"],
-            groups=json.loads(row["groups"]),
+            id=str(user_id),
+            display_name=display_name,
+            groups=list(stored_groups) or ["default"],
+            groups_asserted=bool(stored_groups),
         )
 
     def create_user(
@@ -266,7 +316,8 @@ class LocalDatabaseProvider(IdentityProvider):
         display_name: str,
         groups: list[str] | None = None,
     ) -> UserIdentity:
-        groups = groups or ["default"]
+        # No groups means no memberships: see ``_identity``.
+        groups = [g for g in (groups or []) if g]
         password_hash = self._hash_password(password)
         with self._connect() as conn:
             cursor = conn.execute(
@@ -275,9 +326,7 @@ class LocalDatabaseProvider(IdentityProvider):
                 (username, password_hash, display_name, json.dumps(groups)),
             )
             user_id = cursor.lastrowid
-        return UserIdentity(
-            id=str(user_id), display_name=display_name, groups=groups
-        )
+        return self._identity(user_id, display_name, groups)
 
     def authenticate(self, username: str, password: str) -> str | None:
         with self._connect() as conn:
