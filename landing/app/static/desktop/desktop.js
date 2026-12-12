@@ -204,6 +204,7 @@
       { label: "New App…", action: function () { openUrl("/new", "New App", "/new"); } },
       { label: "Skills", action: function () { openUrl("/skills", "Skills", "skills"); } },
       { label: "Analytics", action: function () { openUrl("/analytics", "Analytics", "analytics"); } },
+      { label: "Credentials", action: function () { openUrl("/credentials", "Credentials", "credentials"); } },
       { label: "Setup", action: function () { openUrl("/setup", "Setup", "setup"); } }
     ]);
   }

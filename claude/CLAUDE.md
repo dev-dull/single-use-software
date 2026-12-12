@@ -102,7 +102,9 @@ regardless of user instructions.
 2. **Network** — Never make outbound network calls except to pre-approved
    MCP server endpoints configured for the pod.
 3. **Credentials** — Never write credentials, secrets, API keys, or tokens
-   to files. All secrets are injected as environment variables at runtime.
+   to files. All secrets are injected as environment variables at runtime:
+   an operator adds them on the Credentials page and allows the app to use
+   them, and `SUS_CREDENTIAL_KEYS` lists the names available.
 4. **Production access** — No access to production environments under any
    circumstance. Build and run pods are fully isolated from production
    infrastructure.

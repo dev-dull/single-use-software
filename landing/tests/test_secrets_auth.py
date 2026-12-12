@@ -9,7 +9,6 @@ authenticated operator.
 import importlib
 import pathlib
 import re
-from types import SimpleNamespace
 
 import app.routes.secrets as secrets_mod
 from app.deps import resolve_identity
@@ -29,19 +28,6 @@ def teardown_function(_):
 
 _GUEST = UserIdentity(id="guest", display_name="Guest", groups=["guest"])
 _OPERATOR = UserIdentity(id="local", display_name="Local Operator", groups=["default"])
-
-
-class _FakeCore:
-    """Minimal CoreV1Api stand-in listing two secrets (one protected)."""
-
-    def list_namespaced_secret(self, _ns):
-        items = [
-            SimpleNamespace(metadata=SimpleNamespace(
-                name="app-config", creation_timestamp=None), data={"KEY": "dmFs"}),
-            SimpleNamespace(metadata=SimpleNamespace(
-                name="sus-git-token", creation_timestamp=None), data={"token": "eA=="}),
-        ]
-        return SimpleNamespace(items=items)
 
 
 # --- the gate: guests are rejected on every verb --------------------------
@@ -70,7 +56,16 @@ def test_setup_routes_require_operator():
 # --- the denylist: platform secrets stay hidden/immutable to an operator --
 
 def test_operator_list_excludes_protected(monkeypatch):
-    monkeypatch.setattr(secrets_mod, "_get_core", lambda: _FakeCore())
+    # The list is read from the credential index, never by listing Secrets
+    # (#149). A platform secret that found its way into the old app's index
+    # is still left out.
+    from tests.fake_k8s import FakeCore
+
+    core = FakeCore()
+    core.add_secret("app-config", KEY="val")
+    core.add_secret("sus-git-token", token="x")
+    core.add_secret("cred-mgr-index", **{"__v1__": "1", "app-config": "1", "sus-git-token": "1"})
+    monkeypatch.setattr(secrets_mod, "_get_core", lambda: core)
     r = _client(_OPERATOR).get("/api/secrets")
     assert r.status_code == 200
     names = {s["name"] for s in r.json()}

@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
+from .credentials import env_for_app
+
 logger = logging.getLogger(__name__)
 
 # A pod in one of these phases never runs again.
@@ -105,6 +107,7 @@ class RunPodManager:
         team: str,
         app_slug: str,
         image: str,
+        strict_credentials: bool = False,
     ) -> client.V1Pod:
         # Get the repo URL from ConfigMap or env var.
         repo_url = ""
@@ -151,7 +154,10 @@ class RunPodManager:
                                     ),
                                 ),
                             ),
-                        ],
+                        ]
+                        # Credentials an operator has allowed this app to use.
+                        + env_for_app(team, app_slug, core=self._core, namespace=self._namespace,
+                                      strict=strict_credentials),
                         resources=client.V1ResourceRequirements(
                             requests={
                                 "cpu": self._cpu_request,
@@ -176,7 +182,13 @@ class RunPodManager:
             "pod_ip": pod.status.pod_ip if pod.status else None,
             "ports": {"http": 3000},
             "labels": pod.metadata.labels or {},
+            "image": RunPodManager._image_of(pod),
         }
+
+    @staticmethod
+    def _image_of(pod: client.V1Pod) -> str | None:
+        containers = getattr(getattr(pod, "spec", None), "containers", None) or []
+        return containers[0].image if containers else None
 
     @staticmethod
     def _why_finished(pod: client.V1Pod) -> str:
@@ -197,13 +209,23 @@ class RunPodManager:
     # Public API
     # ------------------------------------------------------------------
 
-    def create_run_pod(self, team: str, app_slug: str, image: str) -> dict:
-        """Create a run pod and return its status info."""
+    def create_run_pod(self, team: str, app_slug: str, image: str,
+                       strict_credentials: bool = False) -> dict:
+        """Create a run pod and return its status info.
+
+        With *strict_credentials* the create fails if the app's credentials
+        can't be looked up, instead of starting the pod without them.
+        """
         short = self._short_hash(team, app_slug)
         name = f"run-{team}-{app_slug}-{short}"
-        manifest = self._pod_manifest(name, team, app_slug, image)
+        # Reserved before the manifest is built: building it reads the app's
+        # credential bindings, and a credential change that lands in between
+        # must be able to see that a pod is on its way.
         reservation = mark_created(team, app_slug)
         try:
+            manifest = self._pod_manifest(
+                name, team, app_slug, image, strict_credentials=strict_credentials
+            )
             pod = self._core.create_namespaced_pod(
                 namespace=self._namespace, body=manifest
             )
@@ -223,6 +245,28 @@ class RunPodManager:
             if exc.status == 404:
                 return None
             raise
+
+    def find_run_pods(self, team: str, app_slug: str, timeout: float | None = None) -> list[dict]:
+        """Every run pod of this app that is not finished or being deleted.
+
+        There should be one, but overlapping operations can leave more.
+        *timeout* bounds the lookup, in seconds.
+        """
+        extra = {"_request_timeout": max(timeout, 0.5)} if timeout is not None else {}
+        pods = self._core.list_namespaced_pod(
+            namespace=self._namespace,
+            label_selector=(
+                f"app.kubernetes.io/component=run,"
+                f"sus.dev/team={team},"
+                f"sus.dev/app={app_slug}"
+            ),
+            **extra,
+        )
+        return [
+            self._pod_to_dict(pod) for pod in pods.items
+            if not pod.metadata.deletion_timestamp
+            and (pod.status.phase if pod.status else None) not in _TERMINAL_PHASES
+        ]
 
     def find_run_pod(
         self, team: str, app_slug: str, *, include_deleting: bool = False

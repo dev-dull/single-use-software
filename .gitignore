@@ -12,6 +12,9 @@ build/
 
 # SQLite databases (ephemeral, not committed)
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 
 # Claude Code local settings (not the project's claude/ directory)
 .claude/

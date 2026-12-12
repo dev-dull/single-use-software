@@ -56,6 +56,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(repo_sync, "APPS_DIR", clone)
     monkeypatch.setenv("SUS_BUILD_IMAGE", "build:test")
     run_mod._run_pod_ips.clear()
+    run_mod._run_pod_replaced_at.clear()
     run_pods_mod._recent_creates.clear()
 
     live = set()
@@ -354,3 +355,45 @@ def test_pod_created_by_publish_or_rollback_stops_an_auto_create(harness):
     run_mod._run_pod_ips[("team", "app")] = (__import__("time").monotonic(), False, None)
     assert "Starting" in client.get("/run/team/app/proxy/").text
     assert pods.created == []
+
+
+def test_lookup_in_flight_when_the_pod_is_replaced_does_not_remember_the_old_address(harness):
+    setup, live, calls, client = harness
+    started, release = threading.Event(), threading.Event()
+
+    class _ReplacedMidLookup(_RunPods):
+        def find_run_pod(self, _team, _app, **_kwargs):
+            self.finds += 1
+            if self.finds == 1:
+                started.set()
+                release.wait(5)
+                return _pod("10.0.0.1")       # the pod that is about to be replaced
+            return _pod("10.0.0.2")
+
+    setup(_Store(), _ReplacedMidLookup())
+
+    async def scenario():
+        slow = asyncio.create_task(run_mod._run_pod_lookup("team", "app"))
+        await asyncio.to_thread(started.wait, 5)
+        run_mod.forget_run_pod("team", "app")     # what a credential restart does
+        release.set()
+        return await slow
+
+    assert asyncio.run(scenario()) == (True, "10.0.0.2")
+    assert run_mod._run_pod_ips[("team", "app")][2] == "10.0.0.2"
+
+
+def test_lookup_replaced_twice_reports_a_pod_without_an_address(harness):
+    # "No pod" would send the request to the publish-time address.
+    setup, live, calls, client = harness
+
+    class _AlwaysReplaced(_RunPods):
+        def find_run_pod(self, _team, _app, **_kwargs):
+            self.finds += 1
+            run_mod.forget_run_pod("team", "app")     # replaced during every lookup
+            return None
+
+    pods = _AlwaysReplaced()
+    setup(_Store("10.0.0.9"), pods)
+    assert asyncio.run(run_mod._run_pod_lookup("team", "app")) == (True, None)
+    assert pods.finds == 2 and ("team", "app") not in run_mod._run_pod_ips

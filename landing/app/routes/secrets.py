@@ -11,6 +11,7 @@ open-proxy modes, where a pod can appear authenticated).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 
@@ -68,6 +69,28 @@ def _protected_response(request: Request, name: str) -> JSONResponse:
     )
 
 
+def _store():
+    from ..credentials import CredentialStore
+
+    return CredentialStore(core=_get_core(), namespace=_namespace())
+
+
+def _managed_response() -> JSONResponse:
+    return JSONResponse(
+        {"error": "This credential is managed on the Credentials page; change it there"},
+        status_code=409,
+    )
+
+
+async def _is_managed(name: str) -> bool:
+    """True if *name* is a credential the Credentials page owns.
+
+    Those carry app bindings. Changing or replacing one here would skip the
+    binding decision and the restart of the apps that use it.
+    """
+    return await asyncio.to_thread(_store().is_managed, name)
+
+
 def _get_core() -> client.CoreV1Api:
     global _core
     if _core is None:
@@ -85,48 +108,50 @@ def _namespace() -> str:
 
 @router.get("")
 async def list_secrets() -> JSONResponse:
-    """List secret names in the workloads namespace (values are never exposed)."""
+    """List credentials (names and key names; values are never exposed).
+
+    Read from the platform's credential index, so the landing service account
+    does not need ``list`` on Secrets (#149).
+    """
     try:
-        core = _get_core()
-        secrets = core.list_namespaced_secret(_namespace())
-        result = []
-        for s in secrets.items:
-            if _is_protected(s.metadata.name):
-                continue
-            result.append({
-                "name": s.metadata.name,
-                "keys": list(s.data.keys()) if s.data else [],
-                "created": s.metadata.creation_timestamp.isoformat() if s.metadata.creation_timestamp else None,
-            })
-        return JSONResponse(result)
-    except Exception:
-        logger.exception("Failed to list secrets")
+        # Several Kubernetes reads: keep them off the event loop.
+        credentials = await asyncio.to_thread(_store().list)
+        return JSONResponse([
+            {"name": c["name"], "keys": c["keys"], "apps": c["apps"]}
+            for c in credentials if not _is_protected(c["name"])
+        ])
+    except ApiException as exc:
+        if exc.status == 403:
+            logger.error("Kubernetes refused the landing app access to credentials")
+            return JSONResponse(
+                {"error": "The landing app's service account is not allowed to read "
+                          "credentials in the workloads namespace. Check the chart's RBAC."},
+                status_code=502,
+            )
+        logger.error("Failed to list secrets: Kubernetes status %s", exc.status)
+        return JSONResponse({"error": "Failed to list secrets"}, status_code=500)
+    except Exception as exc:
+        logger.error("Failed to list secrets: %s", type(exc).__name__)
         return JSONResponse({"error": "Failed to list secrets"}, status_code=500)
 
 
 @router.get("/{name}")
-async def get_secret(request: Request, name: str, values: bool = False) -> JSONResponse:
-    """Get a secret's metadata and optionally its values.
+async def get_secret(request: Request, name: str) -> JSONResponse:
+    """Get a secret's metadata: its key names, never its values.
 
-    Pass ?values=true to include decoded secret values.
-    By default only key names are returned.
+    No route returns a stored value. An app receives a credential as
+    environment variables once an operator allows it on the Credentials page.
     """
     if _is_protected(name):
         return _protected_response(request, name)
     try:
         core = _get_core()
         secret = core.read_namespaced_secret(name, _namespace())
-        result = {
+        return JSONResponse({
             "name": secret.metadata.name,
             "keys": list(secret.data.keys()) if secret.data else [],
             "created": secret.metadata.creation_timestamp.isoformat() if secret.metadata.creation_timestamp else None,
-        }
-        if values and secret.data:
-            import base64
-            result["data"] = {
-                k: base64.b64decode(v).decode() for k, v in secret.data.items()
-            }
-        return JSONResponse(result)
+        })
     except ApiException as exc:
         if exc.status == 404:
             return JSONResponse({"error": "Secret not found"}, status_code=404)
@@ -147,6 +172,8 @@ async def create_secret(request: Request) -> JSONResponse:
             return _protected_response(request, name)
         if not data:
             return JSONResponse({"error": "At least one key-value pair is required"}, status_code=400)
+        if await _is_managed(name):
+            return _managed_response()
 
         core = _get_core()
         secret = client.V1Secret(
@@ -174,6 +201,8 @@ async def update_secret(name: str, request: Request) -> JSONResponse:
 
         if not data:
             return JSONResponse({"error": "At least one key-value pair is required"}, status_code=400)
+        if await _is_managed(name):
+            return _managed_response()
 
         core = _get_core()
         secret = client.V1Secret(
@@ -196,6 +225,8 @@ async def delete_secret(request: Request, name: str) -> JSONResponse:
     if _is_protected(name):
         return _protected_response(request, name)
     try:
+        if await _is_managed(name):
+            return _managed_response()
         core = _get_core()
         core.delete_namespaced_secret(name, _namespace())
         return JSONResponse({"status": "deleted", "name": name})

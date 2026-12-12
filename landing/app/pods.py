@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
+from .credentials import env_for_app
+
 
 class BuildPodManager:
     """Wraps the Kubernetes Python client to manage build pods."""
@@ -125,6 +127,15 @@ class BuildPodManager:
                         + (
                             [client.V1EnvVar(name="SUS_MCP_CONFIG", value=json.dumps(mcp_config))]
                             if mcp_config
+                            else []
+                        )
+                        # Credentials an operator has allowed this app to use,
+                        # so the preview can reach the same services. Never for
+                        # an anonymous builder: pods reach the build route as
+                        # "guest", and a build session comes with a terminal.
+                        + (
+                            env_for_app(team, app_slug, core=self._core, namespace=self._namespace)
+                            if user_id and user_id != "guest"
                             else []
                         ),
                         resources=client.V1ResourceRequirements(

@@ -80,6 +80,17 @@ ingress:
   #    hosts:
   #      - sus.local
 
+# -- Network isolation for build and run pods.
+networkPolicy:
+  # Allow connections INTO build and run pods only from the landing app's
+  # namespace. Build pods serve a terminal with no login of its own, and both
+  # kinds of pod hold credentials, so nothing else should be able to reach
+  # them. It applies to EVERY pod in the workloads namespace: anything else
+  # you run there that accepts connections (a database, say) becomes
+  # unreachable from other namespaces. Set to false only if that affects you,
+  # your CNI mishandles NetworkPolicy, or you run your own policies.
+  isolateWorkloads: true
+
 # -- Authentication (forward-auth). Disabled by default: SUS runs single-user
 # with no login. When enabled, a bundled Authelia is deployed and the landing pod
 # switches to trusted-header (proxy-header) identity.
