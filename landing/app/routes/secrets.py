@@ -77,48 +77,41 @@ def _namespace() -> str:
 
 @router.get("")
 async def list_secrets() -> JSONResponse:
-    """List secret names in the workloads namespace (values are never exposed)."""
+    """List credentials (names and key names; values are never exposed).
+
+    Read from the platform's credential index, so the landing service account
+    does not need ``list`` on Secrets (#149).
+    """
     try:
-        core = _get_core()
-        secrets = core.list_namespaced_secret(_namespace())
-        result = []
-        for s in secrets.items:
-            if _is_protected(s.metadata.name):
-                continue
-            result.append({
-                "name": s.metadata.name,
-                "keys": list(s.data.keys()) if s.data else [],
-                "created": s.metadata.creation_timestamp.isoformat() if s.metadata.creation_timestamp else None,
-            })
-        return JSONResponse(result)
-    except Exception:
-        logger.exception("Failed to list secrets")
+        from ..credentials import CredentialStore
+
+        credentials = CredentialStore(core=_get_core(), namespace=_namespace()).list()
+        return JSONResponse([
+            {"name": c["name"], "keys": c["keys"], "apps": c["apps"]}
+            for c in credentials if not _is_protected(c["name"])
+        ])
+    except Exception as exc:
+        logger.error("Failed to list secrets: %s", type(exc).__name__)
         return JSONResponse({"error": "Failed to list secrets"}, status_code=500)
 
 
 @router.get("/{name}")
-async def get_secret(name: str, values: bool = False) -> JSONResponse:
-    """Get a secret's metadata and optionally its values.
+async def get_secret(name: str) -> JSONResponse:
+    """Get a secret's metadata: its key names, never its values.
 
-    Pass ?values=true to include decoded secret values.
-    By default only key names are returned.
+    No route returns a stored value. An app receives a credential as
+    environment variables once an operator allows it on the Credentials page.
     """
     if _is_protected(name):
         return _protected_response()
     try:
         core = _get_core()
         secret = core.read_namespaced_secret(name, _namespace())
-        result = {
+        return JSONResponse({
             "name": secret.metadata.name,
             "keys": list(secret.data.keys()) if secret.data else [],
             "created": secret.metadata.creation_timestamp.isoformat() if secret.metadata.creation_timestamp else None,
-        }
-        if values and secret.data:
-            import base64
-            result["data"] = {
-                k: base64.b64decode(v).decode() for k, v in secret.data.items()
-            }
-        return JSONResponse(result)
+        })
     except ApiException as exc:
         if exc.status == 404:
             return JSONResponse({"error": "Secret not found"}, status_code=404)

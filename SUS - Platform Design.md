@@ -177,7 +177,7 @@ CLAUDE.md is baked into the container image at /home/sus/.claude/CLAUDE.md (Clau
 4. **Safety rules**:  
    * Never modify files outside apps/{team}/ unless explicitly constructing shared skills  
    * Never make outbound network calls except to pre-approved MCP server endpoints  
-   * Never write credentials or secrets to files — use environment variables injected at runtime  
+   * Never write credentials or secrets to files — use environment variables injected at runtime (added by an operator on the Credentials page and bound to the app)  
    * No access to production environments under any circumstance
 
 ---
@@ -300,7 +300,8 @@ On build mode entry:
 * **Loading page** with spinner while run pod starts (5-min timeout with error)
 * Setup page for API key, Git token, and repo URL (K8s secrets/configmap)
 * Optional Helm Ingress template with WebSocket annotation examples
-* Operator-only secrets management API (`/api/secrets`); build/run pods are rejected
+* Operator-only secrets management API (`/api/secrets`); build/run pods are rejected; no route returns a value
+* **Credentials page** (`/credentials`): operators add credentials and bind them to apps; bound credentials are injected into that app's build and run pods as environment variables (`secretKeyRef`), indexed in the `sus-credentials` ConfigMap
 * Operator group (`auth.operatorGroups`): Setup and the secrets API require membership, not just a login
 * Pluggable identity provider interface (defaults to single-user)
 * Guidance skills framework with authoring guide

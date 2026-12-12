@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
+from .credentials import env_for_app
+
 logger = logging.getLogger(__name__)
 
 # A pod in one of these phases never runs again.
@@ -151,7 +153,9 @@ class RunPodManager:
                                     ),
                                 ),
                             ),
-                        ],
+                        ]
+                        # Credentials an operator has allowed this app to use.
+                        + env_for_app(team, app_slug, core=self._core, namespace=self._namespace),
                         resources=client.V1ResourceRequirements(
                             requests={
                                 "cpu": self._cpu_request,

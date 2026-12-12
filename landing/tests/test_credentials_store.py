@@ -1,0 +1,232 @@
+"""CredentialStore: Secrets plus a platform-owned index, and never a value out."""
+
+import base64
+import json
+
+import pytest
+from app.credentials import (
+    INDEX_CONFIGMAP, CredentialError, CredentialStore, env_for_app, injectable_keys,
+    key_problem, normalise_apps, slugify,
+)
+from kubernetes.client.rest import ApiException
+
+from tests.fake_k8s import FakeCore
+
+
+@pytest.fixture
+def core():
+    return FakeCore()
+
+
+@pytest.fixture
+def store(core):
+    return CredentialStore(core=core, namespace="sus-workloads")
+
+
+def _index(core):
+    return json.loads(core.configmaps[INDEX_CONFIGMAP]["data"]["index.json"])
+
+
+def test_create_stores_a_secret_and_an_index_entry(store, core):
+    name = store.create("Sales Database", "prod", {"DATABASE_URL": "postgres://u:p@h/db"},
+                        ["sales/dashboard"])
+    assert name == "sales-database"
+    assert core.value(name, "DATABASE_URL") == "postgres://u:p@h/db"
+    assert core.secrets[name]["labels"] == {"sus.dev/credential": "true"}
+    assert _index(core)[name] == {
+        "display_name": "Sales Database", "description": "prod", "apps": ["sales/dashboard"]}
+
+
+def test_nothing_the_store_returns_contains_a_value(store, core):
+    store.create("Sales Database", "", {"DATABASE_URL": "s3cr3t-value"}, ["sales/dashboard"])
+    everything = json.dumps([store.list(), store.get("sales-database"),
+                             store.for_app("sales", "dashboard")])
+    assert "s3cr3t-value" not in everything
+    assert base64.b64encode(b"s3cr3t-value").decode() not in everything
+    assert "s3cr3t-value" not in json.dumps(core.configmaps)
+
+
+def test_list_never_lists_secrets(store, core):
+    store.create("One", "", {"A_KEY": "1"}, [])
+    assert [c["name"] for c in store.list()] == ["one"]  # FakeCore fails on a list call
+
+
+@pytest.mark.parametrize("display_name", ["", "   ", "!!!", "sus-git-token", "cred-mgr-index"])
+def test_create_rejects_unusable_or_reserved_names(store, core, display_name):
+    with pytest.raises(CredentialError):
+        store.create(display_name, "", {"A_KEY": "1"}, [])
+    assert core.secrets == {}
+
+
+@pytest.mark.parametrize("key", [
+    "1ABC", "has-dash", "has space", "", "PATH", "path", "SUS_API_URL", "GIT_TOKEN",
+    "ANTHROPIC_API_KEY", "APP_TEAM", "_dn_abc", "_ds_abc", "LD_PRELOAD",
+])
+def test_key_names_must_be_safe_environment_variables(store, key):
+    assert key_problem(key)
+    with pytest.raises(CredentialError):
+        store.create("Thing", "", {key: "v"}, [])
+
+
+def test_create_refuses_a_duplicate_and_an_existing_secret(store, core):
+    store.create("Thing", "", {"A_KEY": "1"}, [])
+    with pytest.raises(CredentialError) as exc:
+        store.create("thing", "", {"A_KEY": "2"}, [])
+    assert exc.value.status == 409
+    core.add_secret("someone-elses", X="1")
+    with pytest.raises(CredentialError):
+        store.create("Someone Elses", "", {"A_KEY": "2"}, [])
+    assert core.value("someone-elses", "X") == "1"
+    assert core.value("thing", "A_KEY") == "1"
+
+
+def test_create_needs_a_key(store):
+    with pytest.raises(CredentialError):
+        store.create("Thing", "", {}, [])
+
+
+@pytest.mark.parametrize("apps", [["nope"], ["a/b/c"], ["../x/y"], ["team/.git"], ["a b/c"]])
+def test_bad_app_names_are_rejected(apps):
+    with pytest.raises(CredentialError):
+        normalise_apps(apps)
+
+
+def test_apps_are_normalised():
+    assert normalise_apps([" b/app ", "a/app", "b/app", "", "/a/app/"]) == ["a/app", "b/app"]
+
+
+def test_update_keeps_untouched_values_and_applies_changes(store, core):
+    store.create("Thing", "", {"KEEP": "old", "CHANGE": "old", "DROP": "old"}, ["a/one"])
+    affected = store.update("thing", "Thing 2", "desc", {"CHANGE": "new", "ADDED": "x"},
+                            ["DROP"], ["a/one", "b/two"])
+    assert core.value("thing", "KEEP") == "old"
+    assert core.value("thing", "CHANGE") == "new"
+    assert core.value("thing", "ADDED") == "x"
+    assert "DROP" not in core.secrets["thing"]["data"]
+    assert _index(core)["thing"] == {
+        "display_name": "Thing 2", "description": "desc", "apps": ["a/one", "b/two"]}
+    assert affected == ["a/one", "b/two"]
+
+
+def test_update_of_bindings_only_restarts_just_the_apps_that_changed(store, core):
+    store.create("Thing", "", {"A_KEY": "1"}, ["a/one", "a/two"])
+    affected = store.update("thing", "Thing", "", {}, [], ["a/two", "a/three"])
+    assert affected == ["a/one", "a/three"]
+    assert ("replace_secret", "thing") not in core.calls
+
+
+def test_update_cannot_remove_the_last_key(store, core):
+    store.create("Thing", "", {"ONLY": "1"}, [])
+    with pytest.raises(CredentialError):
+        store.update("thing", "Thing", "", {}, ["ONLY"], [])
+    assert core.value("thing", "ONLY") == "1"
+
+
+def test_update_of_unknown_or_unindexed_name_is_refused(store, core):
+    core.add_secret("sus-git-token", GIT_TOKEN="platform")
+    core.add_secret("not-ours", X="1")
+    for name in ("sus-git-token", "not-ours", "missing"):
+        with pytest.raises(CredentialError) as exc:
+            store.update(name, "x", "", {"A_KEY": "pwned"}, [], [])
+        assert exc.value.status == 404
+    assert core.value("sus-git-token", "GIT_TOKEN") == "platform"
+    assert core.value("not-ours", "X") == "1"
+
+
+def test_delete_removes_secret_and_index_entry(store, core):
+    store.create("Thing", "", {"A_KEY": "1"}, ["a/one"])
+    assert store.delete("thing") == ["a/one"]
+    assert "thing" not in core.secrets and "thing" not in _index(core)
+    with pytest.raises(CredentialError):
+        store.delete("thing")
+
+
+def test_delete_only_touches_indexed_credentials(store, core):
+    core.add_secret("sus-git-token", GIT_TOKEN="platform")
+    core.add_secret("not-ours", X="1")
+    for name in ("sus-git-token", "not-ours"):
+        with pytest.raises(CredentialError):
+            store.delete(name)
+    assert set(core.secrets) == {"sus-git-token", "not-ours"}
+
+
+def test_index_save_retries_on_conflict(store, core):
+    store.create("One", "", {"A_KEY": "1"}, [])
+    core.conflicts = 2
+    store.create("Two", "", {"A_KEY": "1"}, [])
+    assert set(_index(core)) == {"one", "two"}
+
+
+def test_index_save_gives_up_after_repeated_conflicts(store, core):
+    store.create("One", "", {"A_KEY": "1"}, [])
+    core.conflicts = 99
+    with pytest.raises(CredentialError) as exc:
+        store.update("one", "One", "", {}, [], ["a/b"])
+    assert exc.value.status == 503
+
+
+def test_for_app_returns_only_bound_credentials_and_usable_keys(store, core):
+    store.create("Bound", "", {"DATABASE_URL": "x", "API_KEY": "y"}, ["sales/dashboard"])
+    store.create("Other", "", {"OTHER_KEY": "z"}, ["sales/other"])
+    core.secrets["bound"]["data"]["_dn_Qm91bmQ"] = "MQ=="      # old marker key
+    core.secrets["bound"]["data"]["bad-name"] = "MQ=="          # added by hand
+    core.secrets["bound"]["data"]["GIT_TOKEN"] = "MQ=="         # would shadow the platform's
+    assert store.for_app("sales", "dashboard") == [("bound", ["API_KEY", "DATABASE_URL"])]
+    assert store.for_app("sales", "nothing") == []
+
+
+def test_injectable_keys_reports_what_it_skipped():
+    assert injectable_keys(["OK", "_dn_x", "bad-name", "PATH"]) == (["OK"], ["bad-name", "PATH"])
+
+
+def test_env_for_app_uses_secret_refs_and_lists_names(store, core):
+    store.create("Bound", "", {"DATABASE_URL": "postgres://secret", "API_KEY": "y"}, ["sales/dashboard"])
+    store.create("Second", "", {"API_KEY": "other", "EXTRA": "e"}, ["sales/dashboard"])
+    env = env_for_app("sales", "dashboard", core=core, namespace="sus-workloads")
+    by_name = {e.name: e for e in env}
+    assert set(by_name) == {"API_KEY", "DATABASE_URL", "EXTRA", "SUS_CREDENTIAL_KEYS"}
+    ref = by_name["DATABASE_URL"].value_from.secret_key_ref
+    assert (ref.name, ref.key, ref.optional) == ("bound", "DATABASE_URL", True)
+    assert by_name["DATABASE_URL"].value is None           # never an inline value
+    assert by_name["API_KEY"].value_from.secret_key_ref.name == "bound"  # first one wins
+    assert by_name["SUS_CREDENTIAL_KEYS"].value == "API_KEY,DATABASE_URL,EXTRA"
+    assert "postgres://secret" not in repr(env)
+
+
+def test_env_for_app_is_empty_and_quiet_when_nothing_is_bound_or_lookup_fails(core):
+    assert env_for_app("sales", "dashboard", core=core, namespace="ns") == []
+
+    class Broken(FakeCore):
+        def read_namespaced_config_map(self, *_a):
+            raise ApiException(status=500)
+
+    assert env_for_app("sales", "dashboard", core=Broken(), namespace="ns") == []
+
+
+def test_missing_secret_is_shown_as_missing_and_not_injected(store, core):
+    store.create("Gone", "", {"A_KEY": "1"}, ["a/b"])
+    del core.secrets["gone"]
+    assert store.get("gone")["missing"] is True
+    assert store.for_app("a", "b") == []
+    with pytest.raises(CredentialError):
+        store.update("gone", "Gone", "", {"A_KEY": "2"}, [], ["a/b"])
+
+
+def test_credentials_from_the_old_app_are_imported_unbound(store, core):
+    dn = base64.urlsafe_b64encode(b"New Home Listings").decode().rstrip("=")
+    core.add_secret("new-home-listings", DB_CONN="x", **{f"_dn_{dn}": "1"})
+    core.add_secret("cred-mgr-index", **{"__v1__": "1", "new-home-listings": "1",
+                                         "gone": "1", "sus-git-token": "1"})
+    core.add_secret("sus-git-token", GIT_TOKEN="platform")
+    listed = store.list()
+    assert [(c["name"], c["display_name"], c["keys"], c["apps"]) for c in listed] == [
+        ("new-home-listings", "New Home Listings", ["DB_CONN"], [])]
+    # Importing again changes nothing, and a later edit is not overwritten.
+    store.update("new-home-listings", "Renamed", "", {}, [], ["example/new-home-listings"])
+    assert store.list()[0]["display_name"] == "Renamed"
+    assert store.for_app("example", "new-home-listings") == [("new-home-listings", ["DB_CONN"])]
+
+
+def test_slugify():
+    assert slugify("  Sales  Database! ") == "sales-database"
+    assert len(slugify("x" * 100)) == 63

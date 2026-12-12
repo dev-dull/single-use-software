@@ -277,12 +277,23 @@ Git operations happen automatically in the background. **Never mention git to th
 
 The SUS platform exposes APIs that apps can call. The base URL is available as the `SUS_API_URL` environment variable.
 
-### Secrets
+### Credentials (passwords, API keys, connection strings)
 
-Secret management (`/api/secrets`) is **operator-only** and not available from a
-build or run pod — requests from here are rejected. Credentials your app needs at
-runtime are provided by the operator as environment variables; ask the user to add
-any new secret through the SUS platform rather than calling the API.
+Credentials reach your app as **environment variables**. The operator adds them on
+the platform's **Credentials** page and chooses which apps may use each one.
+
+- `SUS_CREDENTIAL_KEYS` lists the names available to this app, separated by commas
+  (for example `DATABASE_URL,WEATHER_API_KEY`). If it is unset, this app has none.
+- Read a value with `os.environ["NAME"]` (or `process.env.NAME`). Check the name is
+  present and show a friendly message if it is not.
+- **Never print, log, display, or write a credential's value anywhere** — not in the
+  page, not in the terminal, not in a file.
+- If the app needs a credential that is not listed, tell the user: *"This needs a
+  password or key that hasn't been added yet. Ask whoever runs SUS to add it on the
+  Credentials page and allow this app to use it, then start a new build session."*
+  Do not ask the user to paste a secret into the chat.
+- The secrets API (`/api/secrets`) is operator-only and never returns values; calls
+  from a build or run pod are rejected.
 
 ---
 

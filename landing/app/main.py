@@ -21,6 +21,7 @@ from .middleware import AnalyticsMiddleware
 from .routes.analytics import router as analytics_router
 from .routes.auth import router as auth_router
 from .routes.build import router as build_router
+from .routes.credentials import router as credentials_router
 from .routes.mcp import router as mcp_router
 from .routes.run import router as run_router
 from .routes.sessions import router as sessions_router
@@ -59,6 +60,7 @@ app = FastAPI(title="SUS Landing Page", version="0.1.0", lifespan=_lifespan)
 app.include_router(analytics_router)
 app.include_router(auth_router)
 app.include_router(build_router)
+app.include_router(credentials_router)
 app.include_router(debug_router)
 app.include_router(mcp_router)
 app.include_router(run_router)
