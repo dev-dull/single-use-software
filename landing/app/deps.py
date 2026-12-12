@@ -8,14 +8,35 @@ circular import.
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import Depends, HTTPException
 from starlette.requests import Request
 
 from .config import create_identity_provider, load_config
 from .identity import IdentityProvider, UserIdentity
 
+logger = logging.getLogger(__name__)
+
 # Instantiated once at import time from the active configuration.
-_identity_provider: IdentityProvider = create_identity_provider(load_config())
+_config = load_config()
+_identity_provider: IdentityProvider = create_identity_provider(_config)
+
+
+def _parse_operator_groups(config: dict) -> frozenset[str]:
+    """Read ``identity_options.operator_groups`` as a set of group names."""
+    raw = (config.get("identity_options") or {}).get("operator_groups") or []
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    return frozenset(str(g).strip() for g in raw if str(g).strip())
+
+
+_operator_groups: frozenset[str] = _parse_operator_groups(_config)
+
+
+def get_operator_groups() -> frozenset[str]:
+    """Groups whose members are operators. Empty: every logged-in user is."""
+    return _operator_groups
 
 
 def get_identity_provider() -> IdentityProvider:
@@ -47,18 +68,45 @@ def _is_guest(identity: UserIdentity) -> bool:
 
 
 async def require_operator(
+    request: Request,
     identity: UserIdentity = Depends(resolve_identity),
+    operator_groups: frozenset[str] = Depends(get_operator_groups),
 ) -> UserIdentity:
-    """Require an authenticated (non-guest) operator identity.
+    """Require an operator identity.
 
     Build/run pods call the platform API directly, bypassing the forward-auth
     proxy, so they resolve to the anonymous ``guest`` identity. Routes that
     manage cluster credentials depend on this to reject those (and any other
-    unauthenticated) callers. In single-user / no-auth deployments every
-    request is the local operator, so this is a no-op there by design.
+    unauthenticated) callers.
+
+    When ``identity_options.operator_groups`` is set, the caller must also
+    belong to one of those groups, so an ordinary logged-in user is not an
+    operator (#123). With no groups configured every logged-in user is one.
+    In single-user / no-auth deployments every request is the local operator
+    and no groups are configured, so this is a no-op there by design.
     """
     if _is_guest(identity):
+        _log_denied(request, identity, "not logged in")
         raise HTTPException(
             status_code=403, detail="operator authentication required"
         )
+    if operator_groups and not operator_groups.intersection(identity.groups or ()):
+        _log_denied(request, identity, "not in an operator group")
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "operator access required: your account is not in an operator "
+                "group (" + ", ".join(sorted(operator_groups)) + ")"
+            ),
+        )
     return identity
+
+
+def _log_denied(request: Request, identity: UserIdentity, reason: str) -> None:
+    """Record a refused operator request: useful for spotting probing and
+    misconfiguration (#123)."""
+    client = request.client.host if request.client else "unknown"
+    logger.warning(
+        "Operator access denied (%s): user=%r %s %s from %s",
+        reason, identity.id, request.method, request.url.path, client,
+    )

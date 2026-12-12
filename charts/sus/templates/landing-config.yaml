@@ -15,6 +15,7 @@ data:
       "identity_provider": "proxy-header",
       "identity_options": {
         "trusted_proxies": {{ .Values.auth.trustedProxies | toJson }},
+        "operator_groups": {{ .Values.auth.operatorGroups | default list | toJson }},
         "header_style": "remote"
       }
     }
