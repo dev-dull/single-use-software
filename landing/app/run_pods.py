@@ -108,6 +108,7 @@ class RunPodManager:
         app_slug: str,
         image: str,
         strict_credentials: bool = False,
+        commit: str | None = None,
     ) -> client.V1Pod:
         # Get the repo URL from ConfigMap or env var.
         repo_url = ""
@@ -127,6 +128,9 @@ class RunPodManager:
                     "app.kubernetes.io/component": "run",
                     "sus.dev/team": team,
                     "sus.dev/app": app_slug,
+                    # Which commit this pod serves, so a replacement can be
+                    # compared with the app's active version (#152).
+                    **({"sus.dev/commit": commit} if commit else {}),
                 },
             ),
             spec=client.V1PodSpec(
@@ -144,6 +148,13 @@ class RunPodManager:
                             client.V1EnvVar(name="APP_TEAM", value=team),
                             client.V1EnvVar(name="APP_SLUG", value=app_slug),
                             client.V1EnvVar(name="GIT_REPO_URL", value=repo_url),
+                            # #152: the pod serves the app's active version, not
+                            # whatever the repo's default branch holds now.
+                            *(
+                                [client.V1EnvVar(name="GIT_COMMIT", value=commit)]
+                                if commit
+                                else []
+                            ),
                             client.V1EnvVar(
                                 name="GIT_TOKEN",
                                 value_from=client.V1EnvVarSource(
@@ -210,11 +221,14 @@ class RunPodManager:
     # ------------------------------------------------------------------
 
     def create_run_pod(self, team: str, app_slug: str, image: str,
-                       strict_credentials: bool = False) -> dict:
+                       strict_credentials: bool = False,
+                       commit: str | None = None) -> dict:
         """Create a run pod and return its status info.
 
         With *strict_credentials* the create fails if the app's credentials
-        can't be looked up, instead of starting the pod without them.
+        can't be looked up, instead of starting the pod without them. *commit*
+        is the app version the pod must serve (#152); without it the pod falls
+        back to the repository's default branch.
         """
         short = self._short_hash(team, app_slug)
         name = f"run-{team}-{app_slug}-{short}"
@@ -224,7 +238,8 @@ class RunPodManager:
         reservation = mark_created(team, app_slug)
         try:
             manifest = self._pod_manifest(
-                name, team, app_slug, image, strict_credentials=strict_credentials
+                name, team, app_slug, image,
+                strict_credentials=strict_credentials, commit=commit,
             )
             pod = self._core.create_namespaced_pod(
                 namespace=self._namespace, body=manifest

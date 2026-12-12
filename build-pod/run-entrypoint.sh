@@ -11,6 +11,8 @@ set -euo pipefail
 # Environment variables:
 #   GIT_REPO_URL  — repository clone URL
 #   GIT_TOKEN     — token for HTTPS auth (optional)
+#   GIT_COMMIT    — the commit the app's active version was published from
+#                   (optional; without it the default branch is served)
 #   APP_TEAM      — the app's category
 #   APP_SLUG      — the app's slug
 # ---------------------------------------------------------------------------
@@ -34,6 +36,17 @@ fi
 APP_ROOT="/home/sus/app"
 rm -rf "$APP_ROOT"
 git clone --depth 1 "$REPO_URL" "$APP_ROOT"
+
+# Serve the app's active version (#152). A run pod that only follows the default
+# branch would undo a rollback as soon as the pod is replaced.
+if [ -n "${GIT_COMMIT:-}" ]; then
+    if ! git -C "$APP_ROOT" fetch --depth 1 origin "$GIT_COMMIT" 2>/dev/null; then
+        # Some servers refuse a fetch by sha; take the full history instead.
+        git -C "$APP_ROOT" fetch origin
+    fi
+    git -C "$APP_ROOT" checkout --detach "$GIT_COMMIT"
+    echo "Serving commit $GIT_COMMIT"
+fi
 
 APP_DIR="${APP_ROOT}/${APP_TEAM}/${APP_SLUG}"
 if [ ! -d "$APP_DIR" ]; then

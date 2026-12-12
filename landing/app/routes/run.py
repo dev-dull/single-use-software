@@ -19,6 +19,7 @@ from ..identity import UserIdentity
 from ..proxy import http_proxy
 from ..published_apps import PublishedAppStore
 from ..run_pods import RunPodManager, mark_created, recently_created, unmark_created
+from ..versions import VersionTracker
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ _templates = Jinja2Templates(directory=str(_templates_dir))
 
 _run_pod_mgr: Optional[RunPodManager] = None
 _published_store: Optional[PublishedAppStore] = None
+_version_tracker: Optional[VersionTracker] = None
 
 
 def _get_run_pod_mgr() -> RunPodManager:
@@ -147,6 +149,13 @@ def _published_pod_ip(team: str, app_slug: str) -> str | None:
         logger.exception("Failed to check published store for %s/%s", team, app_slug)
         return None
     return published.get("pod_ip") if published else None
+
+
+def _get_version_tracker() -> VersionTracker:
+    global _version_tracker
+    if _version_tracker is None:
+        _version_tracker = VersionTracker()
+    return _version_tracker
 
 
 # ---------------------------------------------------------------------------
@@ -296,13 +305,24 @@ async def run_proxy(
                 # another request, a publish or a rollback may have started a
                 # pod while the lookup was running.
                 if not existing and not recently_created(team, app_slug):
-                    logger.info("Auto-creating run pod for %s/%s", team, app_slug)
+                    # #152: serve the app's active version, not the default
+                    # branch. Otherwise replacing the pod after a rollback
+                    # silently brings the app back on the latest code while
+                    # the version tracker still reports the rolled-back one.
+                    commit = None
+                    try:
+                        active = _get_version_tracker().get_active_version(team, app_slug)
+                        commit = (active or {}).get("commit_hash") or None
+                    except Exception:
+                        logger.exception("Failed to read the active version of %s/%s", team, app_slug)
+                    logger.info("Auto-creating run pod for %s/%s at %s", team, app_slug, commit or "default branch")
                     # Reserved before the call: other requests run while it is
                     # in flight. create_run_pod releases it if it fails.
                     reservation = mark_created(team, app_slug)
                     try:
                         await asyncio.to_thread(
-                            mgr.create_run_pod, team=team, app_slug=app_slug, image=build_image
+                            mgr.create_run_pod, team=team, app_slug=app_slug,
+                            image=build_image, commit=commit,
                         )
                     except Exception:
                         unmark_created(team, app_slug, reservation)
