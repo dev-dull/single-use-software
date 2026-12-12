@@ -66,8 +66,8 @@ class ProxyHeaderProvider(IdentityProvider):
     - ``Remote-Name`` -- display name
     - ``Remote-Groups`` -- comma-separated group list
 
-    The ``X-Forwarded-*`` variants are accepted as a fallback for proxies
-    that use that naming (oauth2-proxy, etc.).
+    For proxies that use the ``X-Forwarded-*`` naming (oauth2-proxy, etc.)
+    set ``header_style="forwarded"``. Only one family is read at a time.
 
     Security: these headers are only trustworthy when they came from the
     forward-auth proxy. Any client — including a semi-untrusted build/run
@@ -80,19 +80,36 @@ class ProxyHeaderProvider(IdentityProvider):
     from ``X-Forwarded-For``.
     """
 
-    # Header names in preference order: Authelia's Remote-* first, then the
-    # X-Forwarded-* fallback.
-    _USER_HEADERS = ("Remote-User", "Remote-Email",
-                     "X-Forwarded-User", "X-Forwarded-Email")
-    _NAME_HEADERS = ("Remote-Name", "X-Forwarded-Name")
-    _GROUPS_HEADERS = ("Remote-Groups", "X-Forwarded-Groups")
+    # One header family per deployment, chosen by ``header_style``. Fields are
+    # never mixed across families: the forward-auth rule overwrites only the
+    # family it uses, so a header from the other one is whatever the client
+    # sent. Reading it as a fallback would let a user with no groups claim
+    # any group, and groups decide who is an operator (#123).
+    _HEADER_FAMILIES = {
+        "remote": {
+            "user": ("Remote-User", "Remote-Email"),
+            "name": ("Remote-Name",),
+            "groups": ("Remote-Groups",),
+        },
+        "forwarded": {
+            "user": ("X-Forwarded-User", "X-Forwarded-Email"),
+            "name": ("X-Forwarded-Name",),
+            "groups": ("X-Forwarded-Groups",),
+        },
+    }
 
     def __init__(
         self,
         trusted_proxies: Optional[Sequence[str]] = None,
         header_style: str = "remote",
     ) -> None:
+        if header_style not in self._HEADER_FAMILIES:
+            raise ValueError(
+                f"Unknown header_style {header_style!r}; use one of "
+                + ", ".join(sorted(self._HEADER_FAMILIES))
+            )
         self._header_style = header_style
+        self._headers = self._HEADER_FAMILIES[header_style]
         self._trusted_networks: list[ipaddress._BaseNetwork] = []
         for entry in trusted_proxies or []:
             try:
@@ -150,12 +167,12 @@ class ProxyHeaderProvider(IdentityProvider):
         if not self._peer_trusted(request):
             return self._guest()
 
-        user_id = self._first_header(request, self._USER_HEADERS)
+        user_id = self._first_header(request, self._headers["user"])
         if not user_id:
             return self._guest()
 
-        display_name = self._first_header(request, self._NAME_HEADERS) or user_id
-        groups_header = self._first_header(request, self._GROUPS_HEADERS) or "default"
+        display_name = self._first_header(request, self._headers["name"]) or user_id
+        groups_header = self._first_header(request, self._headers["groups"]) or "default"
         groups = [g.strip() for g in groups_header.split(",") if g.strip()]
 
         return UserIdentity(

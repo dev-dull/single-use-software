@@ -207,7 +207,7 @@ ingress:
     nginx.ingress.kubernetes.io/auth-response-headers: "Remote-User,Remote-Groups,Remote-Name,Remote-Email"
 ```
 
-Prefer a different provider (tinyauth, oauth2-proxy, Authentik)? The landing app consumes standard `Remote-*`/`X-Forwarded-*` headers, so any forward-auth proxy works — set `auth.enabled=false`, run your own proxy, and set `auth.trustedProxies` (via a `proxy-header` config) to its pod CIDR. See [`SUS - Platform Design.md`](SUS%20-%20Platform%20Design.md) for the trusted-header hardening model.
+Prefer a different provider (tinyauth, oauth2-proxy, Authentik)? The landing app consumes standard `Remote-*` headers, or `X-Forwarded-*` headers when its config sets `"header_style": "forwarded"`, so any forward-auth proxy works — set `auth.enabled=false`, run your own proxy, and set `auth.trustedProxies` (via a `proxy-header` config) to its pod CIDR. It reads one family only, never a mix: make sure your proxy overwrites every header in that family, including the groups header, because group membership decides who is an operator. See [`SUS - Platform Design.md`](SUS%20-%20Platform%20Design.md) for the trusted-header hardening model.
 
 ---
 
