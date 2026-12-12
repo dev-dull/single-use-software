@@ -26,6 +26,10 @@ class UserIdentity:
     id: str
     display_name: str
     groups: Optional[Sequence[str]] = field(default_factory=list)
+    # False when the identity provider stated no groups and ``groups`` holds
+    # the stand-in ("default") used for ordinary app access. A stand-in must
+    # never count as membership of an operator group.
+    groups_asserted: bool = True
 
 
 class IdentityProvider(abc.ABC):
@@ -123,6 +127,7 @@ class ProxyHeaderProvider(IdentityProvider):
                     "Ignoring invalid trusted_proxies entry: %r", entry
                 )
         self._warned_open = False
+        self._warned_family = False
 
     @staticmethod
     def _guest() -> UserIdentity:
@@ -153,6 +158,25 @@ class ProxyHeaderProvider(IdentityProvider):
             return False
         return any(peer in net for net in self._trusted_networks)
 
+    def _warn_if_other_family(self, request: Request) -> None:
+        """Say so, once, when a trusted proxy sends the other header family.
+
+        That is a deployment whose proxy and ``header_style`` disagree: every
+        user would silently become a guest.
+        """
+        if self._warned_family:
+            return
+        for style, headers in self._HEADER_FAMILIES.items():
+            if style != self._header_style and self._first_header(request, headers["user"]):
+                logger.warning(
+                    "A trusted proxy sent %s identity headers but header_style is %r, "
+                    "so the request is treated as a guest. Set "
+                    "identity_options.header_style to %r if that is your proxy's naming.",
+                    style, self._header_style, style,
+                )
+                self._warned_family = True
+                return
+
     @staticmethod
     def _first_header(request: Request, names: Sequence[str]) -> Optional[str]:
         for name in names:
@@ -169,16 +193,18 @@ class ProxyHeaderProvider(IdentityProvider):
 
         user_id = self._first_header(request, self._headers["user"])
         if not user_id:
+            self._warn_if_other_family(request)
             return self._guest()
 
         display_name = self._first_header(request, self._headers["name"]) or user_id
-        groups_header = self._first_header(request, self._headers["groups"]) or "default"
+        groups_header = self._first_header(request, self._headers["groups"]) or ""
         groups = [g.strip() for g in groups_header.split(",") if g.strip()]
 
         return UserIdentity(
             id=user_id,
             display_name=display_name,
             groups=groups if groups else ["default"],
+            groups_asserted=bool(groups),
         )
 
 

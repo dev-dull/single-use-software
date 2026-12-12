@@ -80,3 +80,14 @@ def test_denials_are_logged(client, caplog):
 ])
 def test_operator_groups_are_read_from_config(config, expected):
     assert deps._parse_operator_groups(config) == expected
+
+
+def test_stand_in_group_is_not_membership(client):
+    # The provider stated no groups; "default" is only a stand-in.
+    nobody = UserIdentity(id="carol", display_name="Carol", groups=["default"], groups_asserted=False)
+    r = client(nobody, ["default"]).get(_PROBE)
+    assert r.status_code == 403 and "not in an operator group" in r.text
+    # A provider that really asserts "default" is believed.
+    assert _passes_gate(client(_USER, ["default"]).get(_PROBE))
+    # With no operator groups configured the stand-in changes nothing.
+    assert _passes_gate(client(nobody, []).get(_PROBE))
