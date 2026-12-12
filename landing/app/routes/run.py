@@ -17,7 +17,7 @@ from ..deps import resolve_identity
 from ..identity import UserIdentity
 from ..proxy import http_proxy
 from ..published_apps import PublishedAppStore
-from ..run_pods import RunPodManager
+from ..run_pods import RunPodManager, mark_created, recently_created, unmark_created
 
 logger = logging.getLogger(__name__)
 
@@ -58,13 +58,8 @@ _RUN_POD_CACHE_MAX_ENTRIES = 1024
 # (looked up at, a run pod exists, its IP if it has one yet)
 _run_pod_ips: dict[tuple[str, str], tuple[float, bool, str | None]] = {}
 
-# When a run pod was last auto-created for an app. A new pod takes a moment to
-# show up in a lookup, so without this a burst of requests could each create one.
-_RUN_POD_CREATE_COOLDOWN_SECONDS = 30.0
-
 # Methods the proxy may send a second time after a 502.
 _RETRY_METHODS = frozenset({"GET", "HEAD"})
-_run_pod_created: dict[tuple[str, str], float] = {}
 
 
 async def _run_pod_lookup(
@@ -89,6 +84,10 @@ async def _run_pod_lookup(
         pod_info = await asyncio.to_thread(_get_run_pod_mgr().find_run_pod, team, app_slug)
     except Exception:
         logger.exception("Failed to look up run pod for %s/%s", team, app_slug)
+        newer = _run_pod_ips.get(key)
+        if newer and newer[0] > asked_at:
+            # A lookup that started after this one succeeded; keep its answer.
+            return newer[1], newer[2]
         _run_pod_ips.pop(key, None)
         return None, None
     exists = pod_info is not None
@@ -258,26 +257,27 @@ async def run_proxy(
             build_image = os.environ.get("SUS_BUILD_IMAGE", "")
             if build_image:
                 # Check if a pod for this app is already pending/starting.
-                key = (team, app_slug)
-                # A pod that is still being deleted counts here: whoever is
+                # A pod whose deletion has just begun counts here: whoever is
                 # replacing it (publish, rollback) creates the next one.
-                existing = _recently_created(key) or await asyncio.to_thread(
+                existing = recently_created(team, app_slug) or await asyncio.to_thread(
                     mgr.find_run_pod, team, app_slug, include_deleting=True
                 )
                 # Checked again with no await before the reservation below:
-                # another request may have started a pod during the lookup.
-                if not existing and not _recently_created(key):
+                # another request, a publish or a rollback may have started a
+                # pod while the lookup was running.
+                if not existing and not recently_created(team, app_slug):
                     logger.info("Auto-creating run pod for %s/%s", team, app_slug)
-                    # Set before the call: other requests run while it is in flight.
-                    _run_pod_created[key] = time.monotonic()
+                    # Reserved before the call: other requests run while it is
+                    # in flight. create_run_pod releases it if it fails.
+                    mark_created(team, app_slug)
                     try:
                         await asyncio.to_thread(
                             mgr.create_run_pod, team=team, app_slug=app_slug, image=build_image
                         )
                     except Exception:
-                        _run_pod_created.pop(key, None)
+                        unmark_created(team, app_slug)
                         raise
-                    _run_pod_ips.pop(key, None)
+                    _run_pod_ips.pop((team, app_slug), None)
 
                 # Return a loading page that auto-refreshes.
                 return _starting_page(team, app_slug)
@@ -292,12 +292,6 @@ def _not_published() -> Response:
         content="This app hasn't been published yet. Build it first!",
         status_code=503,
     )
-
-
-def _recently_created(key: tuple[str, str]) -> bool:
-    """True if a run pod was auto-created for this app moments ago."""
-    last = _run_pod_created.get(key)
-    return last is not None and time.monotonic() - last < _RUN_POD_CREATE_COOLDOWN_SECONDS
 
 
 async def _proxy_to_pod(

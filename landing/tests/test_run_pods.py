@@ -1,14 +1,18 @@
 """RunPodManager.find_run_pod: finished pods are removed, not waited on (#146)."""
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+
+import app.run_pods as run_pods_mod
 
 from app.run_pods import RunPodManager
 
 
-def _pod(name, phase, ip=None, deleting=False):
+def _pod(name, phase, ip=None, deleting=False, deleting_for=5):
+    deleted_at = datetime.now(timezone.utc) - timedelta(seconds=deleting_for)
     return SimpleNamespace(
         metadata=SimpleNamespace(
-            name=name, labels={}, deletion_timestamp="2026-01-01T00:00:00Z" if deleting else None
+            name=name, labels={}, deletion_timestamp=deleted_at if deleting else None
         ),
         status=SimpleNamespace(phase=phase, pod_ip=ip),
     )
@@ -19,10 +23,16 @@ class _FakeCore:
         self.pods = pods
         self.deleted = []
         self.delete_error = delete_error
+        self.create_error = None
 
     def list_namespaced_pod(self, namespace, label_selector):
         self.selector = label_selector
         return SimpleNamespace(items=list(self.pods))
+
+    def create_namespaced_pod(self, namespace, body):
+        if self.create_error:
+            raise self.create_error
+        return _pod(body.metadata.name, "Pending")
 
     def delete_namespaced_pod(self, name, namespace, body):
         self.deleted.append(name)
@@ -91,3 +101,27 @@ def test_usable_pod_wins_over_a_deleting_one():
         _pod("run-new", "Pending"),
     ])
     assert mgr.find_run_pod("team", "app", include_deleting=True)["name"] == "run-new"
+
+
+def test_pod_stuck_in_deletion_stops_blocking_a_replacement():
+    mgr = _manager([_pod("run-stuck", "Running", "10.0.0.1", deleting=True, deleting_for=3600)])
+    assert mgr.find_run_pod("team", "app", include_deleting=True) is None
+    assert mgr._core.deleted == []
+
+
+def test_create_run_pod_marks_the_app_as_recently_created(monkeypatch):
+    run_pods_mod._recent_creates.clear()
+    mgr = _manager([])
+    monkeypatch.setattr(mgr, "_pod_manifest", lambda name, *a: SimpleNamespace(
+        metadata=SimpleNamespace(name=name)))
+    assert not run_pods_mod.recently_created("team", "app")
+    mgr.create_run_pod("team", "app", "image")
+    assert run_pods_mod.recently_created("team", "app")
+
+    mgr._core.create_error = RuntimeError("quota")
+    try:
+        mgr.create_run_pod("team", "other", "image")
+    except RuntimeError:
+        pass
+    assert not run_pods_mod.recently_created("team", "other")
+    run_pods_mod._recent_creates.clear()

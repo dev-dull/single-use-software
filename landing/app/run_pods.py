@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import time
 from datetime import datetime, timezone
 
 from kubernetes import client, config
@@ -14,6 +15,32 @@ logger = logging.getLogger(__name__)
 
 # A pod in one of these phases never runs again.
 _TERMINAL_PHASES = ("Succeeded", "Failed")
+
+# How long a pod that is being deleted is taken as a sign that its successor is
+# on the way. A pod on an unreachable node can stay "terminating" for ever, so
+# past this it no longer holds up a replacement.
+_DELETING_WAIT_SECONDS = 90.0
+
+# When a run pod was last created for an app, by anyone in this process
+# (publish, rollback or the run route). A new pod takes a moment to show up in
+# a lookup, so the run route checks this before auto-creating another.
+RECENT_CREATE_SECONDS = 30.0
+_recent_creates: dict[tuple[str, str], float] = {}
+
+
+def mark_created(team: str, app_slug: str) -> None:
+    """Record that a run pod for this app is being created now."""
+    _recent_creates[(team, app_slug)] = time.monotonic()
+
+
+def unmark_created(team: str, app_slug: str) -> None:
+    _recent_creates.pop((team, app_slug), None)
+
+
+def recently_created(team: str, app_slug: str) -> bool:
+    """True if a run pod for this app was created moments ago."""
+    last = _recent_creates.get((team, app_slug))
+    return last is not None and time.monotonic() - last < RECENT_CREATE_SECONDS
 
 
 class RunPodManager:
@@ -154,9 +181,14 @@ class RunPodManager:
         short = self._short_hash(team, app_slug)
         name = f"run-{team}-{app_slug}-{short}"
         manifest = self._pod_manifest(name, team, app_slug, image)
-        pod = self._core.create_namespaced_pod(
-            namespace=self._namespace, body=manifest
-        )
+        mark_created(team, app_slug)
+        try:
+            pod = self._core.create_namespaced_pod(
+                namespace=self._namespace, body=manifest
+            )
+        except Exception:
+            unmark_created(team, app_slug)
+            raise
         return self._pod_to_dict(pod)
 
     def get_run_pod(self, pod_name: str) -> dict | None:
@@ -183,9 +215,11 @@ class RunPodManager:
 
         A pod already being deleted can't serve, so it is skipped. With
         *include_deleting* it is still returned (without an IP) when nothing
-        else matches: a caller deciding whether to create a pod should wait
-        for it to go, because a publish or rollback that is replacing it is
-        about to create the successor itself.
+        else matches and its deletion began recently: a caller deciding
+        whether to create a pod should give a publish or rollback that is
+        replacing it the chance to create the successor. A pod that has been
+        terminating for longer is ignored, so one stuck on a dead node can't
+        block a replacement.
 
         If several pods match, one that is running and has an IP wins.
         """
@@ -201,8 +235,13 @@ class RunPodManager:
         usable = []
         deleting = []
         for pod in pods.items:
-            if pod.metadata.deletion_timestamp:
-                deleting.append({**self._pod_to_dict(pod), "pod_ip": None, "deleting": True})
+            deleted_at = pod.metadata.deletion_timestamp
+            if deleted_at:
+                age = (datetime.now(timezone.utc) - deleted_at).total_seconds()
+                if age < _DELETING_WAIT_SECONDS:
+                    deleting.append(
+                        {**self._pod_to_dict(pod), "pod_ip": None, "deleting": True}
+                    )
                 continue
             phase = pod.status.phase if pod.status else None
             if phase in _TERMINAL_PHASES:

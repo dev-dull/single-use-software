@@ -6,6 +6,7 @@ import threading
 
 import app.repo_sync as repo_sync
 import app.routes.run as run_mod
+import app.run_pods as run_pods_mod
 import pytest
 from app.deps import resolve_identity
 from app.identity import UserIdentity
@@ -55,7 +56,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(repo_sync, "APPS_DIR", clone)
     monkeypatch.setenv("SUS_BUILD_IMAGE", "build:test")
     run_mod._run_pod_ips.clear()
-    run_mod._run_pod_created.clear()
+    run_pods_mod._recent_creates.clear()
 
     live = set()
     calls = []
@@ -76,7 +77,7 @@ def harness(tmp_path, monkeypatch):
     yield setup, live, calls, TestClient(app)
     app.dependency_overrides.clear()
     run_mod._run_pod_ips.clear()
-    run_mod._run_pod_created.clear()
+    run_pods_mod._recent_creates.clear()
 
 
 def test_live_run_pod_wins_over_stale_stored_ip(harness):
@@ -308,3 +309,48 @@ def test_slow_lookup_does_not_replace_a_newer_answer(harness):
     assert fast == (True, "10.0.0.2")
     assert slow == (True, "10.0.0.2")
     assert run_mod._run_pod_ips[("team", "app")][2] == "10.0.0.2"
+
+
+def test_failed_older_lookup_keeps_a_newer_answer(harness):
+    setup, live, calls, client = harness
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    class _FirstFails(_RunPods):
+        def find_run_pod(self, _team, _app, **_kwargs):
+            self.finds += 1
+            if self.finds == 1:
+                first_started.set()
+                release_first.wait(5)
+                raise RuntimeError("kubernetes hiccup")
+            return _pod("10.0.0.2")
+
+    setup(_Store("10.0.0.1"), _FirstFails())
+
+    async def scenario():
+        slow = asyncio.create_task(run_mod._run_pod_lookup("team", "app"))
+        await asyncio.to_thread(first_started.wait, 5)
+        await asyncio.sleep(0.01)
+        await run_mod._run_pod_lookup("team", "app", fresh=True)
+        release_first.set()
+        return await slow
+
+    assert asyncio.run(scenario()) == (True, "10.0.0.2")
+    assert run_mod._run_pod_ips[("team", "app")][2] == "10.0.0.2"
+
+
+def test_pod_created_by_publish_or_rollback_stops_an_auto_create(harness):
+    # The lookup saw nothing, but a rollback created the successor meanwhile.
+    setup, live, calls, client = harness
+
+    class _RollbackDuringLookup(_RunPods):
+        def find_run_pod(self, _team, _app, **_kwargs):
+            self.finds += 1
+            run_pods_mod.mark_created("team", "app")  # what create_run_pod does
+            return None
+
+    pods = _RollbackDuringLookup()
+    setup(_Store(), pods)
+    run_mod._run_pod_ips[("team", "app")] = (__import__("time").monotonic(), False, None)
+    assert "Starting" in client.get("/run/team/app/proxy/").text
+    assert pods.created == []
