@@ -219,7 +219,7 @@ This is the only approach that satisfies all of SUS's constraints at once:
 The identity provider is configured via a single setting in the SUS config file, making it easy to swap without changing application code. Providers:
 
 * **Trusted-header (recommended)** — read `Remote-User` / `Remote-Email` (or, with `header_style: forwarded`, `X-Forwarded-User` / `X-Forwarded-Email`) from the forward-auth proxy. One family is read, never a mix, so a header the proxy does not overwrite cannot supply a user or a group. See the hardening rules below before trusting these.
-* **Local user database** — username/password stored in SQLite, session cookies. The no-proxy fallback for a single operator who wants named login without running an auth stack.
+* **Local user database** — username/password stored in SQLite, session cookies. The no-proxy fallback for a single operator who wants named login without running an auth stack. With operator groups configured, self-registration grants no groups; create the first operator inside the landing pod with `python -m app.create_user <name> --groups <operator group>`.
 * **OIDC / OAuth2** — delegate to a self-hosted IdP (Keycloak, Authentik, Pocket ID, Dex). Heavier; use when an IdP already exists.
 
 **Simplest LAN-only option:** don't expose SUS publicly at all — bind it to the LAN and reach it over Tailscale/WireGuard. This is a network-layer gate (need "keep strangers out") but not per-user identity; pair it with the local-database provider if named users are still wanted. It composes cleanly with forward-auth added later.

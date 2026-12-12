@@ -44,3 +44,39 @@ def test_ordinary_user_cannot_grant_groups(local):
     token = provider.authenticate("bob", "pw-bob")
     r = _register(client, "friend", ["admins"], cookies={"sus_session": token})
     assert r.json()["groups"] == ["default"]
+
+
+def test_self_registered_default_is_not_operator_even_if_default_is_an_operator_group(local, monkeypatch):
+    provider, client = local
+    monkeypatch.setattr(deps, "_operator_groups", frozenset({"default"}))
+    assert _register(client, "mallory").json()["groups"] == ["default"]
+    token = provider.authenticate("mallory", "pw-mallory")
+    assert client.get("/setup", cookies={"sus_session": token}).status_code == 403
+    # Ordinary access still works: the stand-in group is there.
+    me = client.get("/auth/me", cookies={"sus_session": token}).json()
+    assert me["groups"] == ["default"]
+
+
+def test_first_operator_is_created_from_the_command_line(local, monkeypatch, capsys):
+    import app.create_user as cli
+
+    provider, client = local
+    monkeypatch.setattr(cli, "create_identity_provider", lambda _cfg: provider)
+    monkeypatch.setenv("SUS_NEW_USER_PASSWORD", "pw-root")
+    assert cli.main(["root", "--groups", "admins"]) == 0
+    assert "admins" in capsys.readouterr().out
+    token = provider.authenticate("root", "pw-root")
+    assert client.get("/setup", cookies={"sus_session": token}).status_code == 200
+
+    monkeypatch.delenv("SUS_NEW_USER_PASSWORD")
+    assert cli.main(["nopass"]) == 1          # no terminal, no password
+    monkeypatch.setenv("SUS_NEW_USER_PASSWORD", "x")
+    assert cli.main(["root"]) == 1            # duplicate username
+
+
+def test_command_refuses_other_identity_providers(monkeypatch):
+    import app.create_user as cli
+    from app.identity import SingleUserProvider
+
+    monkeypatch.setattr(cli, "create_identity_provider", lambda _cfg: SingleUserProvider())
+    assert cli.main(["x"]) == 2
