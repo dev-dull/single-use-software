@@ -248,3 +248,69 @@ def test_index_entry_for_a_platform_secret_is_never_injected(store, core):
         {"sus-git-token": {"display_name": "x", "description": "", "apps": ["a/b"]}})}}
     assert store.for_app("a", "b") == []
     assert env_for_app("a", "b", core=core, namespace="sus-workloads") == []
+
+
+def test_restart_set_comes_from_the_bindings_the_save_replaced(store, core):
+    # This save was prepared when nothing was bound; meanwhile someone bound an app.
+    store.create("Thing", "", {"A_KEY": "1"}, [])
+    real_read = store._read_index
+    calls = {"n": 0}
+
+    def read_then_someone_else_binds():
+        calls["n"] += 1
+        result = real_read()
+        if calls["n"] == 1:      # after this save's first look, another save lands
+            CredentialStore(core=core, namespace="sus-workloads").update(
+                "thing", "Thing", "", {}, [], ["a/started"])
+        return result
+
+    store._read_index = read_then_someone_else_binds
+    affected = store.update("thing", "Thing", "", {}, [], [])
+    assert affected == ["a/started"]          # it loses the credential, so it restarts
+    assert store.get("thing")["apps"] == []
+
+
+def test_edit_does_not_bring_back_a_credential_deleted_meanwhile(store, core):
+    store.create("Thing", "", {"A_KEY": "1"}, ["a/one"])
+    real_read = store._read_index
+    calls = {"n": 0}
+
+    def read_then_someone_else_deletes():
+        calls["n"] += 1
+        result = real_read()
+        if calls["n"] == 1:
+            CredentialStore(core=core, namespace="sus-workloads").delete("thing")
+        return result
+
+    store._read_index = read_then_someone_else_deletes
+    with pytest.raises(CredentialError) as exc:
+        store.update("thing", "Thing", "", {}, [], ["a/two"])
+    assert exc.value.status == 409
+    assert "thing" not in _index(core)
+
+
+def test_values_saved_but_index_not_still_names_the_apps_to_restart(store, core):
+    store.create("Thing", "", {"A_KEY": "old"}, ["a/one"])
+    core.conflicts = 99
+    with pytest.raises(CredentialError) as exc:
+        store.update("thing", "Renamed", "", {"A_KEY": "new"}, [], ["a/one"])
+    assert core.value("thing", "A_KEY") == "new"
+    assert exc.value.affected == ["a/one"] and "values were saved" in str(exc.value)
+    assert "new" not in str(exc.value).replace("new values", "")
+
+
+def test_delete_that_cannot_update_the_index_still_names_the_apps(store, core):
+    store.create("Thing", "", {"A_KEY": "1"}, ["a/one"])
+    core.conflicts = 99
+    with pytest.raises(CredentialError) as exc:
+        store.delete("thing")
+    assert "thing" not in core.secrets and exc.value.affected == ["a/one"]
+    core.conflicts = 0
+    assert store.delete("thing") == ["a/one"]      # a second delete finishes the job
+    assert "thing" not in _index(core)
+
+
+def test_is_managed(store, core):
+    store.create("Thing", "", {"A_KEY": "1"}, [])
+    core.add_secret("other", X="1")
+    assert store.is_managed("thing") and not store.is_managed("other")

@@ -11,6 +11,7 @@ open-proxy modes, where a pod can appear authenticated).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 
@@ -60,6 +61,28 @@ def _protected_response() -> JSONResponse:
     )
 
 
+def _store():
+    from ..credentials import CredentialStore
+
+    return CredentialStore(core=_get_core(), namespace=_namespace())
+
+
+def _managed_response() -> JSONResponse:
+    return JSONResponse(
+        {"error": "This credential is managed on the Credentials page; change it there"},
+        status_code=409,
+    )
+
+
+async def _is_managed(name: str) -> bool:
+    """True if *name* is a credential the Credentials page owns.
+
+    Those carry app bindings. Changing or replacing one here would skip the
+    binding decision and the restart of the apps that use it.
+    """
+    return await asyncio.to_thread(_store().is_managed, name)
+
+
 def _get_core() -> client.CoreV1Api:
     global _core
     if _core is None:
@@ -83,13 +106,22 @@ async def list_secrets() -> JSONResponse:
     does not need ``list`` on Secrets (#149).
     """
     try:
-        from ..credentials import CredentialStore
-
-        credentials = CredentialStore(core=_get_core(), namespace=_namespace()).list()
+        # Several Kubernetes reads: keep them off the event loop.
+        credentials = await asyncio.to_thread(_store().list)
         return JSONResponse([
             {"name": c["name"], "keys": c["keys"], "apps": c["apps"]}
             for c in credentials if not _is_protected(c["name"])
         ])
+    except ApiException as exc:
+        if exc.status == 403:
+            logger.error("Kubernetes refused the landing app access to credentials")
+            return JSONResponse(
+                {"error": "The landing app's service account is not allowed to read "
+                          "credentials in the workloads namespace. Check the chart's RBAC."},
+                status_code=502,
+            )
+        logger.error("Failed to list secrets: Kubernetes status %s", exc.status)
+        return JSONResponse({"error": "Failed to list secrets"}, status_code=500)
     except Exception as exc:
         logger.error("Failed to list secrets: %s", type(exc).__name__)
         return JSONResponse({"error": "Failed to list secrets"}, status_code=500)
@@ -132,6 +164,8 @@ async def create_secret(request: Request) -> JSONResponse:
             return _protected_response()
         if not data:
             return JSONResponse({"error": "At least one key-value pair is required"}, status_code=400)
+        if await _is_managed(name):
+            return _managed_response()
 
         core = _get_core()
         secret = client.V1Secret(
@@ -159,6 +193,8 @@ async def update_secret(name: str, request: Request) -> JSONResponse:
 
         if not data:
             return JSONResponse({"error": "At least one key-value pair is required"}, status_code=400)
+        if await _is_managed(name):
+            return _managed_response()
 
         core = _get_core()
         secret = client.V1Secret(
@@ -181,6 +217,8 @@ async def delete_secret(name: str) -> JSONResponse:
     if _is_protected(name):
         return _protected_response()
     try:
+        if await _is_managed(name):
+            return _managed_response()
         core = _get_core()
         core.delete_namespaced_secret(name, _namespace())
         return JSONResponse({"status": "deleted", "name": name})

@@ -177,3 +177,92 @@ def test_api_never_returns_values_and_lists_from_the_index(env):
     listed = c.get("/api/secrets")
     assert listed.status_code == 200
     assert listed.json() == [{"name": "thing", "keys": ["A_KEY"], "apps": ["sales/dashboard"]}]
+
+
+def test_create_restarts_apps_that_are_already_running(env):
+    client, _, _, restarted = env
+    assert _create(client()).status_code == 303
+    assert restarted == [["sales/dashboard"]]
+
+
+def test_rejected_create_keeps_the_chosen_apps_but_not_the_values(env):
+    client, _, _, _ = env
+    r = _create(client(), new_key=["bad-key", ""], other_apps="marketing/new-app")
+    assert r.status_code == 400
+    assert 'value="sales/dashboard" checked' in r.text
+    assert 'value="sales/other" checked' not in r.text
+    assert 'value="marketing/new-app"' in r.text and SECRET not in r.text
+
+
+def test_rejected_edit_keeps_the_submitted_apps(env):
+    client, _, store, restarted = env
+    store.create("Thing", "", {"A_KEY": "1"}, ["sales/dashboard"])
+    r = client().post("/credentials/thing", data={
+        "display_name": "Thing", "new_key": ["bad-key"], "new_value": ["x"],
+        "apps": ["sales/other"], "other_apps": "marketing/new-app"})
+    assert r.status_code == 400
+    assert 'value="sales/other" checked' in r.text
+    assert 'value="sales/dashboard" checked' not in r.text
+    assert 'value="marketing/new-app"' in r.text
+    assert store.get("thing")["apps"] == ["sales/dashboard"] and restarted == []
+
+
+def test_values_saved_but_index_failed_restarts_apps_and_says_so(env):
+    client, core, store, restarted = env
+    store.create("Thing", "", {"A_KEY": "old"}, ["sales/dashboard"])
+    core.conflicts = 99
+    r = client().post("/credentials/thing", data={
+        "display_name": "Thing", "key": ["A_KEY"], "value": ["new"], "apps": ["sales/dashboard"]})
+    assert r.status_code == 503
+    assert "new values were saved" in r.text and "were restarted" in r.text
+    assert restarted == [["sales/dashboard"]]
+
+
+def test_edit_error_falls_back_to_the_list_when_the_credential_cannot_be_loaded(env, monkeypatch):
+    client, _, store, _ = env
+    store.create("Thing", "", {"A_KEY": "1"}, [])
+
+    def boom(*_a, **_k):
+        from kubernetes.client.rest import ApiException
+        raise ApiException(status=500)
+
+    monkeypatch.setattr(store, "update", boom)
+    monkeypatch.setattr(store, "get", boom)
+    r = client().post("/credentials/thing", data={"display_name": "Thing"})
+    assert r.status_code == 502 and "cluster refused" in r.text
+
+
+def test_delete_that_fails_part_way_restarts_apps(env):
+    client, core, store, restarted = env
+    store.create("Thing", "", {"A_KEY": "1"}, ["sales/dashboard"])
+    core.conflicts = 99
+    r = client().post("/credentials/thing/delete")
+    assert "values were deleted" in r.text and restarted == [["sales/dashboard"]]
+
+
+def test_api_cannot_change_or_replace_a_credential_the_page_manages(env):
+    client, core, store, _ = env
+    store.create("Thing", "", {"A_KEY": "original"}, ["sales/dashboard"])
+    c = client()
+    assert c.put("/api/secrets/thing", json={"data": {"A_KEY": "x"}}).status_code == 409
+    assert c.delete("/api/secrets/thing").status_code == 409
+    assert c.post("/api/secrets", json={"name": "thing", "data": {"A_KEY": "x"}}).status_code == 409
+    assert core.value("thing", "A_KEY") == "original"
+    assert store.get("thing")["apps"] == ["sales/dashboard"]
+    # Secrets the page does not manage are unaffected.
+    assert c.post("/api/secrets", json={"name": "plain", "data": {"K": "v"}}).status_code == 200
+    assert c.delete("/api/secrets/plain").status_code == 200
+
+
+def test_api_list_reports_a_permission_problem_clearly(env, monkeypatch):
+    client, core, _, _ = env
+    from kubernetes.client.rest import ApiException
+
+    def forbidden(*_a, **_k):
+        raise ApiException(status=403, reason="secret body here")
+
+    monkeypatch.setattr(core, "read_namespaced_config_map", forbidden)
+    monkeypatch.setattr(core, "read_namespaced_secret", lambda *a, **k: (_ for _ in ()).throw(ApiException(status=404)))
+    r = client().get("/api/secrets")
+    assert r.status_code == 502 and "not allowed" in r.json()["error"]
+    assert "secret body" not in r.text

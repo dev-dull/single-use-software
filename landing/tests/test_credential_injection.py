@@ -80,3 +80,11 @@ def test_a_bound_key_cannot_replace_a_platform_variable():
     assert names.count("GIT_TOKEN") == 1 and names.count("APP_TEAM") == 1
     assert _env(_run_manager(core)._pod_manifest(
         "run-x", "sales", "dashboard", "build:test"))["GIT_TOKEN"].value_from.secret_key_ref.name == "sus-git-token"
+
+
+def test_anonymous_builder_gets_no_credentials():
+    # Pods reach the build route as "guest", and a build session has a terminal.
+    for user in ("guest", ""):
+        env = _env(_build_manager(_core_with_binding())._pod_manifest(
+            name="build-g", user_id=user, app_slug="dashboard", branch="b", team="sales"))
+        assert "DATABASE_URL" not in env and "SUS_CREDENTIAL_KEYS" not in env

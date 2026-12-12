@@ -130,8 +130,14 @@ class BuildPodManager:
                             else []
                         )
                         # Credentials an operator has allowed this app to use,
-                        # so the preview can reach the same services.
-                        + env_for_app(team, app_slug, core=self._core, namespace=self._namespace),
+                        # so the preview can reach the same services. Never for
+                        # an anonymous builder: pods reach the build route as
+                        # "guest", and a build session comes with a terminal.
+                        + (
+                            env_for_app(team, app_slug, core=self._core, namespace=self._namespace)
+                            if user_id and user_id != "guest"
+                            else []
+                        ),
                         resources=client.V1ResourceRequirements(
                             requests={"cpu": self._cpu_request, "memory": self._mem_request},
                             limits={"cpu": self._cpu_limit, "memory": self._mem_limit},

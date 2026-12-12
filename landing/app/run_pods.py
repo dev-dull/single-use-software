@@ -180,7 +180,13 @@ class RunPodManager:
             "pod_ip": pod.status.pod_ip if pod.status else None,
             "ports": {"http": 3000},
             "labels": pod.metadata.labels or {},
+            "image": RunPodManager._image_of(pod),
         }
+
+    @staticmethod
+    def _image_of(pod: client.V1Pod) -> str | None:
+        containers = getattr(getattr(pod, "spec", None), "containers", None) or []
+        return containers[0].image if containers else None
 
     @staticmethod
     def _why_finished(pod: client.V1Pod) -> str:

@@ -122,6 +122,17 @@ def _notice(saved: str, failed: list[str]) -> str:
     return saved
 
 
+async def _restart_after_failure(exc: Exception, message: str) -> str:
+    """A change that failed part-way may still have changed what apps receive."""
+    affected = getattr(exc, "affected", None)
+    if not affected:
+        return message
+    failed = await _restart_apps(affected)
+    if failed:
+        return message + " Could not restart: " + ", ".join(failed) + "."
+    return message + " The apps using it were restarted."
+
+
 async def _render_list(request: Request, *, error: str = "", notice: str = "",
                        status_code: int = 200, form: dict | None = None) -> HTMLResponse:
     try:
@@ -130,15 +141,18 @@ async def _render_list(request: Request, *, error: str = "", notice: str = "",
         message, _ = _problem(exc)
         credentials, error = [], error or message
         status_code = status_code if status_code != 200 else 502
+    form = form or {}
     return _templates.TemplateResponse(
         request, "credentials.html",
         context={
             "credentials": credentials,
             "catalog_apps": _catalog_apps(),
+            "chosen": form.get("apps", []),
+            "other_apps": form.get("other_apps", ""),
             "new_rows": range(_NEW_ROWS),
             "error": error,
             "notice": notice,
-            "form": form or {},
+            "form": form,
         },
         status_code=status_code,
     )
@@ -162,30 +176,42 @@ async def credentials_create(request: Request):
     try:
         values = _new_values_from_form(form)
         apps = _apps_from_form(form)
-        await asyncio.to_thread(_get_store().create, display_name, description, values, apps)
+        name = await asyncio.to_thread(
+            _get_store().create, display_name, description, values, apps
+        )
     except Exception as exc:
         message, status = _problem(exc)
         # Send back what was typed, except the values.
         return await _render_list(
             request, error=message, status_code=status,
             form={"display_name": display_name, "description": description,
+                  "apps": [str(a) for a in form.getlist("apps")],
                   "other_apps": str(form.get("other_apps", ""))},
         )
+    # An app that is already running only sees the credential after a restart.
+    created = await asyncio.to_thread(_get_store().get, name)
+    failed = await _restart_apps(created["apps"] if created else [])
+    if failed:
+        return await _render_list(request, notice=_notice("Credential added.", failed))
     return RedirectResponse(url="/credentials?saved=created", status_code=303)
 
 
 async def _render_edit(request: Request, name: str, *, error: str = "",
-                       status_code: int = 200) -> HTMLResponse:
+                       status_code: int = 200, submitted: list[str] | None = None) -> HTMLResponse:
+    """The edit form. *submitted* is the app list from a rejected save, shown
+    again so that fixing one field does not quietly drop the bindings."""
     credential = await asyncio.to_thread(_get_store().get, name)
     if credential is None:
         raise HTTPException(status_code=404, detail="Credential not found")
     catalog = _catalog_apps()
+    chosen = credential["apps"] if submitted is None else submitted
     return _templates.TemplateResponse(
         request, "credential_edit.html",
         context={
             "credential": credential,
             "catalog_apps": catalog,
-            "other_apps": ", ".join(a for a in credential["apps"] if a not in catalog),
+            "chosen": chosen,
+            "other_apps": ", ".join(a for a in chosen if a not in catalog),
             "new_rows": range(_NEW_ROWS),
             "error": error,
         },
@@ -227,7 +253,16 @@ async def credential_update(request: Request, name: str):
         message, status = _problem(exc)
         if status == 404:
             raise HTTPException(status_code=404, detail="Credential not found")
-        return await _render_edit(request, name, error=message, status_code=status)
+        message = await _restart_after_failure(exc, message)
+        try:
+            submitted = [a.strip() for a in _apps_from_form(form) if a.strip()]
+            return await _render_edit(
+                request, name, error=message, status_code=status, submitted=submitted
+            )
+        except Exception:
+            # The credential can't be loaded either (deleted, or the cluster
+            # is refusing reads): show the problem on the list page.
+            return await _render_list(request, error=message, status_code=status)
     failed = await _restart_apps(affected)
     if failed:
         return await _render_list(request, notice=_notice("Credential saved.", failed))
@@ -240,6 +275,7 @@ async def credential_delete(request: Request, name: str):
         affected = await asyncio.to_thread(_get_store().delete, name)
     except Exception as exc:
         message, status = _problem(exc)
+        message = await _restart_after_failure(exc, message)
         return await _render_list(request, error=message, status_code=status)
     failed = await _restart_apps(affected)
     if failed:

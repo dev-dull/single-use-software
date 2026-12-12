@@ -54,9 +54,12 @@ MAX_VALUE_BYTES = 64 * 1024
 class CredentialError(Exception):
     """A problem to show to the operator. The message never contains a value."""
 
-    def __init__(self, message: str, status: int = 400) -> None:
+    def __init__(self, message: str, status: int = 400, affected: list[str] | None = None) -> None:
         super().__init__(message)
         self.status = status
+        # Apps whose pods must still be restarted although the operation
+        # failed part-way (for example the values changed but the index did not).
+        self.affected = list(affected or [])
 
 
 def slugify(display_name: str) -> str:
@@ -370,7 +373,7 @@ class CredentialStore:
             raise CredentialError("Credential not found.", status=404)
         self._check_values(set_values)
         apps = normalise_apps(apps)
-        before = list(index[name].get("apps") or [])
+        seen_apps = list(index[name].get("apps") or [])
 
         values_changed = bool(set_values or remove_keys)
         if values_changed:
@@ -393,13 +396,47 @@ class CredentialStore:
             secret.string_data = None
             self._core.replace_namespaced_secret(name, self._namespace, secret)
 
+        # The bindings this save actually replaces. Someone else may have
+        # changed them since the form was opened, so they are taken from the
+        # index as it is when the write goes through, not from the copy read
+        # above.
+        replaced: dict[str, list[str]] = {}
+
         def change(idx: dict) -> None:
-            entry = idx.setdefault(name, {})
+            if name not in idx:
+                # Deleted while this form was open: don't bring it back.
+                raise CredentialError(
+                    "This credential was deleted while you were editing it.", status=409,
+                    affected=seen_apps if values_changed else [],
+                )
+            entry = idx[name]
+            replaced["apps"] = list(entry.get("apps") or [])
             entry["display_name"] = display_name.strip() or name
             entry["description"] = description.strip()
             entry["apps"] = apps
 
-        self._change_index(change)
+        try:
+            self._change_index(change)
+        except CredentialError as exc:
+            if values_changed and not exc.affected:
+                # The values are already saved; the apps using them still
+                # need a restart even though the rest of the save failed.
+                raise CredentialError(
+                    "The new values were saved, but the name, description and app list "
+                    "could not be. Open the credential and save those again.",
+                    status=exc.status, affected=seen_apps,
+                ) from exc
+            raise
+        except Exception as exc:
+            if values_changed:
+                raise CredentialError(
+                    "The new values were saved, but the name, description and app list "
+                    "could not be. Open the credential and save those again.",
+                    status=502, affected=seen_apps,
+                ) from exc
+            raise
+
+        before = replaced.get("apps", seen_apps)
         if values_changed:
             return sorted(set(before) | set(apps))
         return sorted(set(before) ^ set(apps))
@@ -410,14 +447,33 @@ class CredentialStore:
         if name not in index:
             raise CredentialError("Credential not found.", status=404)
         self._check_name(name)
-        before = list(index[name].get("apps") or [])
+        seen_apps = list(index[name].get("apps") or [])
         try:
             self._core.delete_namespaced_secret(name, self._namespace)
         except ApiException as exc:
             if exc.status != 404:
                 raise
-        self._change_index(lambda idx: idx.pop(name, None))
-        return sorted(before)
+        removed: dict[str, list[str]] = {}
+
+        def change(idx: dict) -> None:
+            entry = idx.pop(name, None) or {}
+            removed["apps"] = list(entry.get("apps") or [])
+
+        try:
+            self._change_index(change)
+        except Exception as exc:
+            # The values are gone, so the apps must restart either way.
+            raise CredentialError(
+                "The credential's values were deleted, but it could not be removed "
+                "from the list. Delete it again to finish.",
+                status=getattr(exc, "status", None) or 502, affected=seen_apps,
+            ) from exc
+        return sorted(set(seen_apps) | set(removed.get("apps", [])))
+
+    def is_managed(self, name: str) -> bool:
+        """True if *name* is a credential in the index."""
+        index, _ = self._read_index()
+        return name in index
 
     # ------------------------------------------------------------------
     # Credentials made by the old Credential Manager app
