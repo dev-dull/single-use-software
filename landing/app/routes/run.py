@@ -82,6 +82,9 @@ async def _run_pod_lookup(
             ttl = _RUN_POD_IP_TTL_SECONDS if hit[2] else _RUN_POD_MISS_TTL_SECONDS
             if time.monotonic() - hit[0] < ttl:
                 return hit[1], hit[2]
+    # An answer is dated from when it was asked for, not when it came back, so
+    # a slow lookup can't pass off an old view of the cluster as a new one.
+    asked_at = time.monotonic()
     try:
         pod_info = await asyncio.to_thread(_get_run_pod_mgr().find_run_pod, team, app_slug)
     except Exception:
@@ -90,6 +93,10 @@ async def _run_pod_lookup(
         return None, None
     exists = pod_info is not None
     pod_ip = pod_info.get("pod_ip") if pod_info else None
+    newer = _run_pod_ips.get(key)
+    if newer and newer[0] > asked_at:
+        # A lookup that started after this one has already answered.
+        return newer[1], newer[2]
     now = time.monotonic()
     if len(_run_pod_ips) >= _RUN_POD_CACHE_MAX_ENTRIES:
         # Any caller can ask about any well-formed name, so keep the cache
@@ -99,7 +106,7 @@ async def _run_pod_lookup(
             del _run_pod_ips[stale]
         if len(_run_pod_ips) >= _RUN_POD_CACHE_MAX_ENTRIES:
             _run_pod_ips.clear()
-    _run_pod_ips[key] = (now, exists, pod_ip)
+    _run_pod_ips[key] = (asked_at, exists, pod_ip)
     return exists, pod_ip
 
 
@@ -252,8 +259,10 @@ async def run_proxy(
             if build_image:
                 # Check if a pod for this app is already pending/starting.
                 key = (team, app_slug)
+                # A pod that is still being deleted counts here: whoever is
+                # replacing it (publish, rollback) creates the next one.
                 existing = _recently_created(key) or await asyncio.to_thread(
-                    mgr.find_run_pod, team, app_slug
+                    mgr.find_run_pod, team, app_slug, include_deleting=True
                 )
                 # Checked again with no await before the reservation below:
                 # another request may have started a pod during the lookup.

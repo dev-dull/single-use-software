@@ -32,7 +32,7 @@ class _RunPods:
         self.finds = 0
         self.created = []
 
-    def find_run_pod(self, _team, _app):
+    def find_run_pod(self, _team, _app, **_kwargs):
         self.finds += 1
         if len(self.answers) > 1:
             return self.answers.pop(0)
@@ -141,7 +141,7 @@ def test_failed_lookup_falls_back_to_stored_ip(harness):
     live.add("10.0.0.1")
 
     class _Broken(_RunPods):
-        def find_run_pod(self, _team, _app):
+        def find_run_pod(self, _team, _app, **_kwargs):
             raise RuntimeError("kubernetes unavailable")
 
     setup(_Store("10.0.0.1"), _Broken())
@@ -219,7 +219,7 @@ def test_overlapping_requests_create_only_one_pod(harness):
     both_looking = threading.Barrier(2, timeout=5)
 
     class _SlowFind(_RunPods):
-        def find_run_pod(self, _team, _app):
+        def find_run_pod(self, _team, _app, **_kwargs):
             self.finds += 1
             if self.gate:
                 both_looking.wait()  # hold until both requests are mid-lookup
@@ -262,3 +262,49 @@ def test_lookup_cache_is_bounded(harness, monkeypatch):
     for i in range(40):
         client.get(f"/run/team/probe{i}/proxy/")
     assert len(run_mod._run_pod_ips) <= 5
+
+
+def test_pod_being_deleted_blocks_a_viewer_created_pod(harness):
+    # During a publish or rollback the old pod is deleted and the new one is
+    # created by that operation; a viewer's request must not add a second.
+    setup, live, calls, client = harness
+
+    class _Deleting(_RunPods):
+        def find_run_pod(self, _team, _app, include_deleting=False):
+            self.finds += 1
+            return {"name": "run-old", "pod_ip": None, "deleting": True} if include_deleting else None
+
+    pods = _Deleting()
+    setup(_Store(), pods)
+    assert "Starting" in client.get("/run/team/app/proxy/").text
+    assert pods.created == []
+
+
+def test_slow_lookup_does_not_replace_a_newer_answer(harness):
+    setup, live, calls, client = harness
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    class _Ordered(_RunPods):
+        def find_run_pod(self, _team, _app, **_kwargs):
+            self.finds += 1
+            if self.finds == 1:
+                first_started.set()
+                release_first.wait(5)
+                return _pod("10.0.0.1")  # an old view of the cluster
+            return _pod("10.0.0.2")
+
+    setup(_Store(), _Ordered())
+
+    async def scenario():
+        slow = asyncio.create_task(run_mod._run_pod_lookup("team", "app"))
+        await asyncio.to_thread(first_started.wait, 5)
+        await asyncio.sleep(0.01)
+        fast = await run_mod._run_pod_lookup("team", "app", fresh=True)
+        release_first.set()
+        return await slow, fast
+
+    slow, fast = asyncio.run(scenario())
+    assert fast == (True, "10.0.0.2")
+    assert slow == (True, "10.0.0.2")
+    assert run_mod._run_pod_ips[("team", "app")][2] == "10.0.0.2"

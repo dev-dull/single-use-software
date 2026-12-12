@@ -76,3 +76,18 @@ def test_no_pods():
     mgr = _manager([])
     assert mgr.find_run_pod("team", "app") is None
     assert "sus.dev/team=team" in mgr._core.selector and "sus.dev/app=app" in mgr._core.selector
+
+
+def test_deleting_pod_is_reported_only_on_request_and_never_with_an_ip():
+    mgr = _manager([_pod("run-old", "Running", "10.0.0.1", deleting=True)])
+    assert mgr.find_run_pod("team", "app") is None
+    found = mgr.find_run_pod("team", "app", include_deleting=True)
+    assert found["name"] == "run-old" and found["pod_ip"] is None
+
+
+def test_usable_pod_wins_over_a_deleting_one():
+    mgr = _manager([
+        _pod("run-old", "Running", "10.0.0.1", deleting=True),
+        _pod("run-new", "Pending"),
+    ])
+    assert mgr.find_run_pod("team", "app", include_deleting=True)["name"] == "run-new"

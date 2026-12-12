@@ -171,14 +171,21 @@ class RunPodManager:
                 return None
             raise
 
-    def find_run_pod(self, team: str, app_slug: str) -> dict | None:
+    def find_run_pod(
+        self, team: str, app_slug: str, *, include_deleting: bool = False
+    ) -> dict | None:
         """Find the usable run pod for this app by label selector.
 
         A pod that has finished (``Succeeded`` / ``Failed``, e.g. after a
         node shutdown) never runs again, and nothing replaces a bare pod.
         Such pods are deleted here and reported as absent, so the caller
-        creates a fresh one instead of waiting on it forever (#146). Pods
-        already being deleted are skipped too.
+        creates a fresh one instead of waiting on it forever (#146).
+
+        A pod already being deleted can't serve, so it is skipped. With
+        *include_deleting* it is still returned (without an IP) when nothing
+        else matches: a caller deciding whether to create a pod should wait
+        for it to go, because a publish or rollback that is replacing it is
+        about to create the successor itself.
 
         If several pods match, one that is running and has an IP wins.
         """
@@ -192,8 +199,10 @@ class RunPodManager:
             label_selector=label_selector,
         )
         usable = []
+        deleting = []
         for pod in pods.items:
             if pod.metadata.deletion_timestamp:
+                deleting.append({**self._pod_to_dict(pod), "pod_ip": None, "deleting": True})
                 continue
             phase = pod.status.phase if pod.status else None
             if phase in _TERMINAL_PHASES:
@@ -213,7 +222,7 @@ class RunPodManager:
                 continue
             usable.append(self._pod_to_dict(pod))
         if not usable:
-            return None
+            return deleting[0] if include_deleting and deleting else None
         for info in usable:
             if info["phase"] == "Running" and info["pod_ip"]:
                 return info
