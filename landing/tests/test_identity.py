@@ -125,3 +125,24 @@ def test_bare_host_ip_trusted_proxy():
     assert trusted.id == "dana"
     untrusted = _resolve(provider, _request("10.43.0.11", {"Remote-User": "dana"}))
     assert untrusted.id == "guest"
+
+
+def test_missing_groups_are_marked_as_a_stand_in():
+    provider = ProxyHeaderProvider(trusted_proxies=TRUSTED)
+    bare = _resolve(provider, _request("10.42.0.5", {"Remote-User": "carol"}))
+    assert list(bare.groups) == ["default"] and bare.groups_asserted is False
+    stated = _resolve(provider, _request(
+        "10.42.0.5", {"Remote-User": "carol", "Remote-Groups": "default"}))
+    assert list(stated.groups) == ["default"] and stated.groups_asserted is True
+
+
+def test_other_header_family_from_a_trusted_proxy_is_warned_about_once(caplog):
+    import logging
+
+    provider = ProxyHeaderProvider(trusted_proxies=TRUSTED)
+    with caplog.at_level(logging.WARNING, logger="app.identity"):
+        for _ in range(3):
+            identity = _resolve(provider, _request("10.42.0.5", {"X-Forwarded-User": "bob"}))
+            assert identity.id == "guest"
+    warnings = [r for r in caplog.records if "header_style" in r.getMessage()]
+    assert len(warnings) == 1 and "forwarded" in warnings[0].getMessage()

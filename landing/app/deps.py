@@ -90,7 +90,10 @@ async def require_operator(
         raise HTTPException(
             status_code=403, detail="operator authentication required"
         )
-    if operator_groups and not operator_groups.intersection(identity.groups or ()):
+    # A stand-in group (the provider stated none) is not proof of membership,
+    # even if an operator group happens to share its name.
+    asserted = (identity.groups or ()) if identity.groups_asserted else ()
+    if operator_groups and not operator_groups.intersection(asserted):
         _log_denied(request, identity, "not in an operator group")
         raise HTTPException(
             status_code=403,
