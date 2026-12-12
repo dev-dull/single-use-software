@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import secrets as _secrets
 from typing import Any
 
 from kubernetes import client, config
@@ -44,10 +45,12 @@ _RESERVED_KEYS = frozenset({
     "PATH", "HOME", "USER", "SHELL", "PWD", "HOSTNAME", "LANG", "TERM", "TZ",
     "USER_ID", "PYTHONPATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "NODE_OPTIONS",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "DISABLE_AUTOUPDATER",  # set by the build pod's entrypoint
 })
 _RESERVED_PREFIXES = ("SUS_", "APP_", "GIT_", "ANTHROPIC_", "CLAUDE_", "KUBERNETES_")
 
 MAX_KEYS = 64
+MAX_KEY_LENGTH = 253  # Kubernetes' limit for a Secret key
 MAX_VALUE_BYTES = 64 * 1024
 # Kubernetes refuses a Secret over 1 MiB; stay clear of it with a plain message.
 MAX_TOTAL_BYTES = 768 * 1024
@@ -64,6 +67,11 @@ class CredentialError(Exception):
         self.affected = list(affected or [])
 
 
+def _new_id() -> str:
+    """Tells one credential from a later one that reuses its name."""
+    return _secrets.token_hex(8)
+
+
 def slugify(display_name: str) -> str:
     """Turn a display name into a Secret name."""
     slug = re.sub(r"[^a-z0-9]+", "-", display_name.lower()).strip("-")
@@ -76,6 +84,8 @@ def is_legacy_marker(key: str) -> bool:
 
 def key_problem(key: str) -> str | None:
     """Why *key* can't be used as a credential key, or None if it can."""
+    if len(key) > MAX_KEY_LENGTH:
+        return f"That key name is too long (the limit is {MAX_KEY_LENGTH} characters)."
     if not _KEY_RE.fullmatch(key):
         return (
             f"“{key}” is not a valid name. Use letters, numbers and "
@@ -265,6 +275,7 @@ class CredentialStore:
     def _describe(self, name: str, meta: dict, secret: Any | None) -> dict:
         return {
             "name": name,
+            "id": meta.get("id", ""),
             "display_name": meta.get("display_name") or name,
             "description": meta.get("description", ""),
             "apps": list(meta.get("apps") or []),
@@ -353,6 +364,7 @@ class CredentialStore:
 
         def add(idx: dict) -> None:
             idx[name] = {
+                "id": _new_id(),
                 "display_name": display_name,
                 "description": description.strip(),
                 "apps": apps,
@@ -381,8 +393,13 @@ class CredentialStore:
         set_values: dict[str, str],
         remove_keys: list[str],
         apps: list[str],
+        expected_id: str | None = None,
     ) -> list[str]:
         """Change a credential. Keys not mentioned keep their stored value.
+
+        *expected_id* is the id the form was opened with. If the credential
+        has since been deleted and another made under the same name, the
+        change is refused rather than applied to the newcomer.
 
         Returns the apps whose pods need restarting to see the change: every
         app bound before or after, if anything they receive changed.
@@ -390,6 +407,7 @@ class CredentialStore:
         index, _ = self._read_index()
         if name not in index:
             raise CredentialError("Credential not found.", status=404)
+        self._check_same(index[name], expected_id)
         # The name may have been made a platform Secret since it was indexed.
         self._check_name(name)
         self._check_values(set_values)
@@ -434,6 +452,7 @@ class CredentialStore:
                     affected=seen_apps if values_changed else [],
                 )
             entry = idx[name]
+            self._check_same(entry, expected_id, affected=seen_apps if values_changed else [])
             replaced["apps"] = list(entry.get("apps") or [])
             entry["display_name"] = display_name.strip() or name
             entry["description"] = description.strip()
@@ -460,11 +479,16 @@ class CredentialStore:
             return sorted(set(before) | set(apps))
         return sorted(set(before) ^ set(apps))
 
-    def delete(self, name: str) -> list[str]:
-        """Delete a credential. Returns the apps that were using it."""
+    def delete(self, name: str, expected_id: str | None = None) -> list[str]:
+        """Delete a credential. Returns the apps that were using it.
+
+        With *expected_id*, a delete that arrives after the credential was
+        already deleted and another made under its name leaves the new one alone.
+        """
         index, _ = self._read_index()
         if name not in index:
             raise CredentialError("Credential not found.", status=404)
+        self._check_same(index[name], expected_id)
         self._check_name(name)
         seen_apps = list(index[name].get("apps") or [])
         try:
@@ -475,8 +499,14 @@ class CredentialStore:
         removed: dict[str, list[str]] = {}
 
         def change(idx: dict) -> None:
-            entry = idx.pop(name, None) or {}
+            entry = idx.get(name)
+            if entry is None:
+                return
+            if expected_id is not None and entry.get("id", "") != expected_id:
+                # Someone has already made a new credential with this name.
+                return
             removed["apps"] = list(entry.get("apps") or [])
+            del idx[name]
 
         try:
             self._change_index(change)
@@ -489,6 +519,15 @@ class CredentialStore:
                 affected=self._bound_now(name, also=seen_apps),
             ) from exc
         return sorted(set(seen_apps) | set(removed.get("apps", [])))
+
+    @staticmethod
+    def _check_same(entry: dict, expected_id: str | None, affected: list[str] | None = None) -> None:
+        if expected_id is not None and entry.get("id", "") != expected_id:
+            raise CredentialError(
+                "This credential was deleted and replaced by another with the same "
+                "name while you had it open. Nothing was changed.",
+                status=409, affected=affected,
+            )
 
     def _bound_now(self, name: str, also: list[str]) -> list[str]:
         """Apps bound to *name* as the index stands now, plus *also*.
@@ -542,7 +581,8 @@ class CredentialStore:
                             description = _b64url_decode(key[len(LEGACY_DESCRIPTION_PREFIX):])
                     except Exception:
                         pass
-                found[name] = {"display_name": display, "description": description, "apps": []}
+                found[name] = {"id": _new_id(), "display_name": display,
+                               "description": description, "apps": []}
             if found:
                 self._change_index(
                     lambda idx: [idx.setdefault(n, m) for n, m in found.items()]

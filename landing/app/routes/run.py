@@ -57,13 +57,23 @@ _RUN_POD_MISS_TTL_SECONDS = 3.0
 _RUN_POD_CACHE_MAX_ENTRIES = 1024
 # (looked up at, a run pod exists, its IP if it has one yet)
 _run_pod_ips: dict[tuple[str, str], tuple[float, bool, str | None]] = {}
+# When an app's run pod was last replaced on purpose. A lookup that began
+# before then describes the old pod and must not be remembered.
+_run_pod_replaced_at: dict[tuple[str, str], float] = {}
+
+
+def forget_run_pod(team: str, app_slug: str) -> None:
+    """Drop what is remembered about an app's run pod: it has been replaced."""
+    key = (team, app_slug)
+    _run_pod_replaced_at[key] = time.monotonic()
+    _run_pod_ips.pop(key, None)
 
 # Methods the proxy may send a second time after a 502.
 _RETRY_METHODS = frozenset({"GET", "HEAD"})
 
 
 async def _run_pod_lookup(
-    team: str, app_slug: str, *, fresh: bool = False
+    team: str, app_slug: str, *, fresh: bool = False, _retry: bool = True
 ) -> tuple[bool | None, str | None]:
     """Find the app's live run pod by its labels: ``(exists, ip)``.
 
@@ -92,6 +102,12 @@ async def _run_pod_lookup(
         return None, None
     exists = pod_info is not None
     pod_ip = pod_info.get("pod_ip") if pod_info else None
+    if _run_pod_replaced_at.get(key, 0.0) >= asked_at:
+        # The pod was replaced while this lookup was running, so its answer
+        # may name the old one. Ask again rather than use or remember it.
+        if _retry:
+            return await _run_pod_lookup(team, app_slug, fresh=True, _retry=False)
+        return exists, None
     newer = _run_pod_ips.get(key)
     if newer and newer[0] > asked_at:
         # A lookup that started after this one has already answered.

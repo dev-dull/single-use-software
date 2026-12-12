@@ -33,7 +33,9 @@ def test_create_stores_a_secret_and_an_index_entry(store, core):
     assert name == "sales-database"
     assert core.value(name, "DATABASE_URL") == "postgres://u:p@h/db"
     assert core.secrets[name]["labels"] == {"sus.dev/credential": "true"}
-    assert _index(core)[name] == {
+    entry = _index(core)[name]
+    assert len(entry.pop("id")) == 16
+    assert entry == {
         "display_name": "Sales Database", "description": "prod", "apps": ["sales/dashboard"]}
 
 
@@ -103,8 +105,9 @@ def test_update_keeps_untouched_values_and_applies_changes(store, core):
     assert core.value("thing", "CHANGE") == "new"
     assert core.value("thing", "ADDED") == "x"
     assert "DROP" not in core.secrets["thing"]["data"]
-    assert _index(core)["thing"] == {
-        "display_name": "Thing 2", "description": "desc", "apps": ["a/one", "b/two"]}
+    entry = _index(core)["thing"]
+    entry.pop("id")
+    assert entry == {"display_name": "Thing 2", "description": "desc", "apps": ["a/one", "b/two"]}
     assert affected == ["a/one", "b/two"]
 
 
@@ -375,3 +378,35 @@ def test_partial_failure_restarts_apps_bound_since_the_form_was_opened(store, co
         store.update("thing", "Thing", "", {"A_KEY": "new"}, [], [])
     assert core.value("thing", "A_KEY") == "new"
     assert exc.value.affected == ["a/late"]
+
+
+def test_stale_form_cannot_change_a_credential_recreated_under_the_same_name(store, core):
+    store.create("Thing", "", {"A_KEY": "first"}, ["a/one"])
+    opened_with = store.get("thing")["id"]
+    store.delete("thing")
+    store.create("Thing", "", {"A_KEY": "second"}, [])
+    with pytest.raises(CredentialError) as exc:
+        store.update("thing", "Thing", "", {"A_KEY": "from-old-form"}, [], ["a/one"],
+                     expected_id=opened_with)
+    assert exc.value.status == 409
+    assert core.value("thing", "A_KEY") == "second" and store.get("thing")["apps"] == []
+    # The current form still works.
+    store.update("thing", "Thing", "", {}, [], ["a/two"], expected_id=store.get("thing")["id"])
+    assert store.get("thing")["apps"] == ["a/two"]
+
+
+def test_delayed_delete_does_not_remove_a_replacement(store, core):
+    store.create("Thing", "", {"A_KEY": "first"}, [])
+    opened_with = store.get("thing")["id"]
+    store.delete("thing", expected_id=opened_with)
+    store.create("Thing", "", {"A_KEY": "second"}, [])
+    with pytest.raises(CredentialError):
+        store.delete("thing", expected_id=opened_with)      # the second click arrives late
+    assert core.value("thing", "A_KEY") == "second" and "thing" in _index(core)
+
+
+def test_key_names_have_a_length_limit_and_entrypoint_names_are_reserved():
+    assert "too long" in key_problem("K" * 254)
+    assert key_problem("K" * 253) is None
+    assert key_problem("DISABLE_AUTOUPDATER")
+    assert injectable_keys(["DISABLE_AUTOUPDATER", "OK"]) == (["OK"], ["DISABLE_AUTOUPDATER"])

@@ -288,3 +288,32 @@ def test_create_succeeds_even_if_the_index_cannot_be_read_back(env, monkeypatch)
     monkeypatch.setattr(store, "create", create_then_break)
     r = _create(client())
     assert r.status_code == 303 and restarted == [["sales/dashboard"]]
+
+
+def test_forms_carry_the_credential_id_and_a_stale_one_is_refused(env):
+    client, core, store, _ = env
+    store.create("Thing", "", {"A_KEY": "first"}, [])
+    old_id = store.get("thing")["id"]
+    c = client()
+    assert f'name="credential_id" value="{old_id}"' in c.get("/credentials/thing").text
+    assert f'name="credential_id" value="{old_id}"' in c.get("/credentials").text
+    store.delete("thing")
+    store.create("Thing", "", {"A_KEY": "second"}, [])
+    r = c.post("/credentials/thing", data={
+        "credential_id": old_id, "display_name": "Thing", "key": ["A_KEY"], "value": ["stale"]})
+    assert r.status_code == 409 and "replaced by another" in r.text
+    c.post("/credentials/thing/delete", data={"credential_id": old_id})
+    assert core.value("thing", "A_KEY") == "second"
+
+
+def test_not_found_after_saved_values_still_restarts(env, monkeypatch):
+    client, _, store, restarted = env
+    from app.credentials import CredentialError
+
+    def saved_then_index_gone(*_a, **_k):
+        raise CredentialError("Credential not found.", status=404, affected=["sales/dashboard"])
+
+    monkeypatch.setattr(store, "update", saved_then_index_gone)
+    monkeypatch.setattr(store, "get", lambda *_: None)
+    r = client().post("/credentials/thing", data={"display_name": "Thing"})
+    assert restarted == [["sales/dashboard"]] and r.status_code == 404

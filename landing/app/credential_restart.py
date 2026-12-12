@@ -77,6 +77,18 @@ def _restart_one(mgr, team: str, app_slug: str) -> bool:
     if not pods:
         return True  # nothing running; it starts with the new values on demand
 
+    # Make sure the replacement can be given its credentials before taking
+    # the old pods away. Pod creation itself carries on without credentials
+    # when they can't be looked up, which is right for a first start but would
+    # here swap a working app for one with nothing, and call it a success.
+    from .credentials import CredentialStore
+
+    try:
+        CredentialStore(core=mgr._core, namespace=mgr._namespace).for_app(team, app_slug)
+    except Exception:
+        logger.warning("Could not look up credentials for %s; leaving it running as it is", app, exc_info=True)
+        return False
+
     image = next((p.get("image") for p in pods if p.get("image")), None)
     for pod in pods:
         mgr.delete_run_pod(pod["name"])
@@ -99,8 +111,8 @@ def _restart_one(mgr, team: str, app_slug: str) -> bool:
 def _forget_address(team: str, app_slug: str) -> None:
     """Drop the run route's remembered pod address for this app."""
     try:
-        from .routes import run as run_routes
+        from .routes.run import forget_run_pod
 
-        run_routes._run_pod_ips.pop((team, app_slug), None)
+        forget_run_pod(team, app_slug)
     except Exception:
         pass

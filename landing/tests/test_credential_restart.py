@@ -38,7 +38,12 @@ def use(monkeypatch):
     run_pods_mod._recent_creates.clear()
     run_routes._run_pod_ips.clear()
 
+    import app.credentials as creds
+
+    monkeypatch.setattr(creds.CredentialStore, "for_app", lambda self, team, app_slug: [])
+
     def install(mgr):
+        mgr._core, mgr._namespace = object(), "sus-workloads"
         monkeypatch.setattr(run_pods_mod, "RunPodManager", lambda: mgr)
         return mgr
 
@@ -63,9 +68,28 @@ def test_app_with_no_pod_is_left_to_start_on_demand(use):
 
 
 def test_failed_delete_is_reported_and_other_apps_still_restart(use):
-    mgr = use(_Mgr({("a", "one"): [{"name": "run-1", "image": "i"}],
-                    ("a", "two"): [{"name": "run-2", "image": "i"}]}, fail_delete=True))
-    assert restart.restart_run_pods(["a/one", "a/two"]) == ["a/one", "a/two"]
+    class _FailsOnRun1(_Mgr):
+        def delete_run_pod(self, name):
+            if name == "run-1":
+                raise RuntimeError("forbidden")
+            self.deleted.append(name)
+
+    mgr = use(_FailsOnRun1({("a", "one"): [{"name": "run-1", "image": "i"}],
+                            ("a", "two"): [{"name": "run-2", "image": "i"}]}))
+    assert restart.restart_run_pods(["a/one", "a/two"]) == ["a/one"]
+    assert mgr.deleted == ["run-2"] and mgr.created == [("a", "two", "i")]
+
+
+def test_restart_is_refused_when_credentials_cannot_be_looked_up(use, monkeypatch):
+    import app.credentials as creds
+
+    def boom(self, team, app_slug):
+        raise RuntimeError("index unreadable")
+
+    monkeypatch.setattr(creds.CredentialStore, "for_app", boom)
+    mgr = use(_Mgr({("a", "one"): [{"name": "run-1", "image": "i"}]}))
+    assert restart.restart_run_pods(["a/one"]) == ["a/one"]
+    assert mgr.deleted == [] and mgr.created == []       # the working pod is left alone
 
 
 def test_failed_replacement_is_reported(use):

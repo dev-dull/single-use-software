@@ -83,6 +83,12 @@ def _apps_from_form(form) -> list[str]:
     return apps
 
 
+def _expected_id(form) -> str | None:
+    """The id of the credential the form was opened for, if the form sent one."""
+    value = form.get("credential_id")
+    return None if value is None else str(value)
+
+
 def _new_values_from_form(form) -> dict[str, str]:
     """Key/value pairs typed into the "new key" rows."""
     values: dict[str, str] = {}
@@ -253,11 +259,14 @@ async def credential_update(request: Request, name: str):
             _get_store().update, name,
             str(form.get("display_name", "")), str(form.get("description", "")),
             set_values, remove_keys, _apps_from_form(form),
+            _expected_id(form),
         )
     except Exception as exc:
         message, status = _problem(exc)
-        if status == 404:
+        if status == 404 and not getattr(exc, "affected", None):
             raise HTTPException(status_code=404, detail="Credential not found")
+        # Even a "not found" can follow saved values (the index vanished
+        # after the Secret was written), so restart first.
         message = await _restart_after_failure(exc, message)
         try:
             submitted = [a.strip() for a in _apps_from_form(form) if a.strip()]
@@ -276,8 +285,9 @@ async def credential_update(request: Request, name: str):
 
 @router.post("/{name}/delete", response_model=None)
 async def credential_delete(request: Request, name: str):
+    form = await request.form()
     try:
-        affected = await asyncio.to_thread(_get_store().delete, name)
+        affected = await asyncio.to_thread(_get_store().delete, name, _expected_id(form))
     except Exception as exc:
         message, status = _problem(exc)
         message = await _restart_after_failure(exc, message)
