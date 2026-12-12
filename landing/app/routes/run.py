@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -15,7 +17,7 @@ from ..deps import resolve_identity
 from ..identity import UserIdentity
 from ..proxy import http_proxy
 from ..published_apps import PublishedAppStore
-from ..run_pods import RunPodManager
+from ..run_pods import RunPodManager, mark_created, recently_created, unmark_created
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,77 @@ def _get_published_store() -> PublishedAppStore:
     if _published_store is None:
         _published_store = PublishedAppStore()
     return _published_store
+
+
+# How long a run pod lookup is reused before asking Kubernetes again. The proxy
+# handles every request an app makes, so the lookup can't run each time, but a
+# pod IP can be handed to a different pod once its owner is gone. "No pod" is
+# remembered more briefly, so a pod that has just started is picked up quickly.
+_RUN_POD_IP_TTL_SECONDS = 10.0
+_RUN_POD_MISS_TTL_SECONDS = 3.0
+_RUN_POD_CACHE_MAX_ENTRIES = 1024
+# (looked up at, a run pod exists, its IP if it has one yet)
+_run_pod_ips: dict[tuple[str, str], tuple[float, bool, str | None]] = {}
+
+# Methods the proxy may send a second time after a 502.
+_RETRY_METHODS = frozenset({"GET", "HEAD"})
+
+
+async def _run_pod_lookup(
+    team: str, app_slug: str, *, fresh: bool = False
+) -> tuple[bool | None, str | None]:
+    """Find the app's live run pod by its labels: ``(exists, ip)``.
+
+    *exists* is None when the lookup itself failed. A pod that is still
+    starting exists but has no IP yet.
+    """
+    key = (team, app_slug)
+    if not fresh:
+        hit = _run_pod_ips.get(key)
+        if hit:
+            ttl = _RUN_POD_IP_TTL_SECONDS if hit[2] else _RUN_POD_MISS_TTL_SECONDS
+            if time.monotonic() - hit[0] < ttl:
+                return hit[1], hit[2]
+    # An answer is dated from when it was asked for, not when it came back, so
+    # a slow lookup can't pass off an old view of the cluster as a new one.
+    asked_at = time.monotonic()
+    try:
+        pod_info = await asyncio.to_thread(_get_run_pod_mgr().find_run_pod, team, app_slug)
+    except Exception:
+        logger.exception("Failed to look up run pod for %s/%s", team, app_slug)
+        newer = _run_pod_ips.get(key)
+        if newer and newer[0] > asked_at:
+            # A lookup that started after this one succeeded; keep its answer.
+            return newer[1], newer[2]
+        _run_pod_ips.pop(key, None)
+        return None, None
+    exists = pod_info is not None
+    pod_ip = pod_info.get("pod_ip") if pod_info else None
+    newer = _run_pod_ips.get(key)
+    if newer and newer[0] > asked_at:
+        # A lookup that started after this one has already answered.
+        return newer[1], newer[2]
+    now = time.monotonic()
+    if len(_run_pod_ips) >= _RUN_POD_CACHE_MAX_ENTRIES:
+        # Any caller can ask about any well-formed name, so keep the cache
+        # bounded: drop what has expired, and everything if that isn't enough.
+        for stale in [k for k, v in _run_pod_ips.items()
+                      if now - v[0] >= _RUN_POD_IP_TTL_SECONDS]:
+            del _run_pod_ips[stale]
+        if len(_run_pod_ips) >= _RUN_POD_CACHE_MAX_ENTRIES:
+            _run_pod_ips.clear()
+    _run_pod_ips[key] = (asked_at, exists, pod_ip)
+    return exists, pod_ip
+
+
+def _published_pod_ip(team: str, app_slug: str) -> str | None:
+    """The address recorded when the app was published, or None."""
+    try:
+        published = _get_published_store().get(team, app_slug)
+    except Exception:
+        logger.exception("Failed to check published store for %s/%s", team, app_slug)
+        return None
+    return published.get("pod_ip") if published else None
 
 
 # ---------------------------------------------------------------------------
@@ -133,47 +206,40 @@ async def run_proxy(
 ) -> Response:
     """Proxy HTTP requests to the published app.
 
-    First checks the published apps store (MVP: proxies to the build pod).
-    Falls back to looking for a dedicated run pod by labels.
+    Looks for the app's live run pod by its labels first. The address stored
+    at publish time is only a fallback for when no run pod exists (the MVP
+    path that serves from the build pod): it is never refreshed, so it goes
+    stale as soon as the pod it names is replaced (#150).
     Returns 503 if no serving endpoint is available.
     """
-    pod_ip = None
+    # Names that can't belong to an app stop here: they come straight from the
+    # URL and would otherwise become cache keys and label-selector text.
+    if not (_NAME_RE.fullmatch(team) and _NAME_RE.fullmatch(app_slug)):
+        return _not_published()
 
-    # 1. Check published apps store (MVP: build pod as run target).
-    try:
-        store = _get_published_store()
-        published = store.get(team, app_slug)
-        if published:
-            pod_ip = published.get("pod_ip")
-    except Exception:
-        logger.exception("Failed to check published store for %s/%s", team, app_slug)
+    # 1. The app's live run pod.
+    pod_exists, pod_ip = await _run_pod_lookup(team, app_slug)
 
-    # 2. Fall back to dedicated run pod lookup.
-    if not pod_ip:
-        try:
-            mgr = _get_run_pod_mgr()
-            pod_info = mgr.find_run_pod(team, app_slug)
-            if pod_info:
-                pod_ip = pod_info.get("pod_ip")
-        except Exception:
-            logger.exception("Failed to look up run pod for %s/%s", team, app_slug)
+    # 2. Fall back to the address recorded at publish time, but not while a
+    # run pod exists and is still starting: by then the stored address names
+    # a pod that is gone, and its IP may belong to someone else's pod.
+    if not pod_ip and not pod_exists:
+        pod_ip = _published_pod_ip(team, app_slug)
 
-    # Try proxying to the pod. If it fails (stale IP, deleted pod), clear
-    # pod_ip and fall through to static file serving.
+    # Try proxying to the pod. A 502 means nothing answered at that address.
+    # The pod may have been replaced since the address was looked up, so ask
+    # Kubernetes again before falling through to static files.
     if pod_ip:
-        try:
-            resp = await http_proxy(
-                request,
-                pod_ip=pod_ip,
-                pod_port=3000,
-                path=f"/{path}" if path else "/",
-                identity=identity,
-            )
-            if resp.status_code != 502:
-                return resp
-            logger.warning("502 from pod_ip %s for %s/%s — falling through to static files", pod_ip, team, app_slug)
-        except Exception:
-            logger.warning("Stale pod_ip %s for %s/%s — falling through to static files", pod_ip, team, app_slug)
+        resp = await _proxy_to_pod(request, pod_ip, path, identity)
+        if resp is None:
+            logger.warning("No answer from pod_ip %s for %s/%s", pod_ip, team, app_slug)
+            _, fresh_ip = await _run_pod_lookup(team, app_slug, fresh=True)
+            # Only repeat a request that is safe to send twice: the app may
+            # have acted on the first one before the 502.
+            if fresh_ip and fresh_ip != pod_ip and request.method in _RETRY_METHODS:
+                resp = await _proxy_to_pod(request, fresh_ip, path, identity)
+        if resp is not None:
+            return resp
 
     # 3. Fall back to serving static files from the repo clone (for static apps).
     app_dir = _app_dir(team, app_slug)
@@ -191,20 +257,59 @@ async def run_proxy(
             build_image = os.environ.get("SUS_BUILD_IMAGE", "")
             if build_image:
                 # Check if a pod for this app is already pending/starting.
-                existing = mgr.find_run_pod(team, app_slug)
-                if not existing:
+                # A pod whose deletion has just begun counts here: whoever is
+                # replacing it (publish, rollback) creates the next one.
+                existing = recently_created(team, app_slug) or await asyncio.to_thread(
+                    mgr.find_run_pod, team, app_slug, include_deleting=True
+                )
+                # Checked again with no await before the reservation below:
+                # another request, a publish or a rollback may have started a
+                # pod while the lookup was running.
+                if not existing and not recently_created(team, app_slug):
                     logger.info("Auto-creating run pod for %s/%s", team, app_slug)
-                    mgr.create_run_pod(team=team, app_slug=app_slug, image=build_image)
+                    # Reserved before the call: other requests run while it is
+                    # in flight. create_run_pod releases it if it fails.
+                    reservation = mark_created(team, app_slug)
+                    try:
+                        await asyncio.to_thread(
+                            mgr.create_run_pod, team=team, app_slug=app_slug, image=build_image
+                        )
+                    except Exception:
+                        unmark_created(team, app_slug, reservation)
+                        raise
+                    _run_pod_ips.pop((team, app_slug), None)
 
                 # Return a loading page that auto-refreshes.
                 return _starting_page(team, app_slug)
         except Exception:
             logger.exception("Failed to auto-create run pod for %s/%s", team, app_slug)
 
+    return _not_published()
+
+
+def _not_published() -> Response:
     return Response(
         content="This app hasn't been published yet. Build it first!",
         status_code=503,
     )
+
+
+async def _proxy_to_pod(
+    request: Request, pod_ip: str, path: str, identity: UserIdentity
+) -> Response | None:
+    """Proxy the request to *pod_ip*; None if nothing answered there."""
+    try:
+        resp = await http_proxy(
+            request,
+            pod_ip=pod_ip,
+            pod_port=3000,
+            path=f"/{path}" if path else "/",
+            identity=identity,
+        )
+    except Exception:
+        logger.warning("Proxy to pod_ip %s failed", pod_ip, exc_info=True)
+        return None
+    return None if resp.status_code == 502 else resp
 
 
 def _starting_page(team: str, app_slug: str) -> HTMLResponse:

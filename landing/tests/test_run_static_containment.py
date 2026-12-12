@@ -25,7 +25,7 @@ class _NoStore:
 
 
 class _NoRunPods:
-    def find_run_pod(self, _team, _app):
+    def find_run_pod(self, _team, _app, **_kwargs):
         return None
 
     def create_run_pod(self, **_kwargs):
