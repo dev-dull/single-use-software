@@ -51,7 +51,9 @@ async def login(request: Request) -> JSONResponse:
         {
             "id": str(row["id"]),
             "display_name": row["display_name"],
-            "groups": _json.loads(row["groups"]),
+            # As /auth/me reports them: an account with no stored groups
+            # shows the stand-in group.
+            "groups": _json.loads(row["groups"]) or ["default"],
         }
     )
     response.set_cookie(

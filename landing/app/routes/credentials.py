@@ -270,6 +270,12 @@ async def credential_update(request: Request, name: str):
         message = await _restart_after_failure(exc, message)
         try:
             submitted = [a.strip() for a in _apps_from_form(form) if a.strip()]
+            # If the save was refused because the credential was replaced or
+            # deleted, the form that comes back is for a different credential.
+            # Show that one's own app list: pre-filling the old form's choices
+            # would put them one click from being saved onto the newcomer.
+            if status == 409:
+                submitted = None
             return await _render_edit(
                 request, name, error=message, status_code=status, submitted=submitted
             )

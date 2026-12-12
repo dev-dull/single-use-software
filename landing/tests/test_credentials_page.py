@@ -300,8 +300,13 @@ def test_forms_carry_the_credential_id_and_a_stale_one_is_refused(env):
     store.delete("thing")
     store.create("Thing", "", {"A_KEY": "second"}, [])
     r = c.post("/credentials/thing", data={
-        "credential_id": old_id, "display_name": "Thing", "key": ["A_KEY"], "value": ["stale"]})
+        "credential_id": old_id, "display_name": "Thing", "key": ["A_KEY"], "value": ["stale"],
+        "apps": ["sales/dashboard"]})
     assert r.status_code == 409 and "replaced by another" in r.text
+    # The form shown now is the new credential's, with its own (empty) app
+    # list, not the old form's choices ready to be saved onto it.
+    assert f'name="credential_id" value="{store.get("thing")["id"]}"' in r.text
+    assert "checked" not in r.text
     c.post("/credentials/thing/delete", data={"credential_id": old_id})
     assert core.value("thing", "A_KEY") == "second"
 

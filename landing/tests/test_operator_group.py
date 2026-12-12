@@ -116,4 +116,6 @@ def test_message_for_an_unusable_configuration_has_no_placeholder(client):
 def test_protected_secret_refusals_are_logged(client, caplog):
     with caplog.at_level(logging.WARNING, logger="app.routes.secrets"):
         client(_ADMIN, ["admins"]).get(_PROBE)
-    assert any("platform-managed Secret" in r.getMessage() for r in caplog.records)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("platform-managed Secret 'sus-git-token'" in m and "GET " + _PROBE in m
+               and "from testclient" in m for m in messages)
