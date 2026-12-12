@@ -28,6 +28,7 @@ def env(monkeypatch):
     monkeypatch.setattr(page, "_catalog_apps", lambda: ["sales/dashboard", "sales/other"])
     monkeypatch.setattr(restart_mod, "restart_run_pods",
                         lambda apps: restarted.append(list(apps)) or [])
+    restart_mod._pending.clear()
     monkeypatch.setattr(secrets_mod, "_get_core", lambda: core)
 
     def client(identity=_ADMIN, groups=("admins",)):
@@ -322,3 +323,29 @@ def test_not_found_after_saved_values_still_restarts(env, monkeypatch):
     monkeypatch.setattr(store, "get", lambda *_: None)
     r = client().post("/credentials/thing", data={"display_name": "Thing"})
     assert restarted == [["sales/dashboard"]] and r.status_code == 404
+
+
+def test_apps_waiting_for_a_restart_are_shown_and_can_be_retried(env, monkeypatch):
+    client, _, _, restarted = env
+    c = client()
+    assert "have not been restarted" not in c.get("/credentials").text
+    restart_mod._pending.update({"sales/dashboard"})
+    assert "sales/dashboard" in c.get("/credentials").text
+    assert "have not been restarted" in c.get("/credentials").text
+
+    r = c.post("/credentials/restart-pending")
+    assert r.status_code == 200 and "Restarted: sales/dashboard" in r.text
+    assert restarted == [["sales/dashboard"]]
+
+    monkeypatch.setattr(restart_mod, "restart_run_pods", lambda apps: list(apps))
+    r = c.post("/credentials/restart-pending")
+    assert r.status_code == 502 and "Still could not restart" in r.text
+    restart_mod._pending.clear()
+
+
+def test_edit_controls_name_the_key_they_affect(env):
+    client, _, store, _ = env
+    store.create("Thing", "", {"DATABASE_URL": "x"}, [])
+    body = client().get("/credentials/thing").text
+    assert 'aria-label="New value for DATABASE_URL"' in body
+    assert 'aria-label="Remove DATABASE_URL"' in body

@@ -381,3 +381,19 @@ def test_lookup_in_flight_when_the_pod_is_replaced_does_not_remember_the_old_add
 
     assert asyncio.run(scenario()) == (True, "10.0.0.2")
     assert run_mod._run_pod_ips[("team", "app")][2] == "10.0.0.2"
+
+
+def test_lookup_replaced_twice_reports_a_pod_without_an_address(harness):
+    # "No pod" would send the request to the publish-time address.
+    setup, live, calls, client = harness
+
+    class _AlwaysReplaced(_RunPods):
+        def find_run_pod(self, _team, _app, **_kwargs):
+            self.finds += 1
+            run_mod.forget_run_pod("team", "app")     # replaced during every lookup
+            return None
+
+    pods = _AlwaysReplaced()
+    setup(_Store("10.0.0.9"), pods)
+    assert asyncio.run(run_mod._run_pod_lookup("team", "app")) == (True, None)
+    assert pods.finds == 2 and ("team", "app") not in run_mod._run_pod_ips

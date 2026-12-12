@@ -23,6 +23,18 @@ def _lock_for(app: str) -> threading.Lock:
         return _locks.setdefault(app, threading.Lock())
 
 
+# Apps whose restart failed and has not succeeded since. Kept in memory: it is
+# lost if the landing app restarts, and the page says so.
+_pending: set[str] = set()
+_pending_guard = threading.Lock()
+
+
+def pending_restarts() -> list[str]:
+    """Apps that still need a restart to pick up a credential change."""
+    with _pending_guard:
+        return sorted(_pending)
+
+
 def restart_run_pods(apps: list[str]) -> list[str]:
     """Replace the run pods of each ``team/app``. Returns the apps that could
     not be restarted.
@@ -43,6 +55,8 @@ def restart_run_pods(apps: list[str]) -> list[str]:
         mgr = RunPodManager()
     except Exception:
         logger.warning("Could not reach the cluster to restart apps", exc_info=True)
+        with _pending_guard:
+            _pending.update(apps)
         return list(apps)
 
     failed: list[str] = []
@@ -57,6 +71,9 @@ def restart_run_pods(apps: list[str]) -> list[str]:
                 failed.append(app)
             finally:
                 _forget_address(team, app_slug)
+    with _pending_guard:
+        _pending.difference_update(a for a in apps if a not in failed)
+        _pending.update(failed)
     return failed
 
 
@@ -70,7 +87,11 @@ def _restart_one(mgr, team: str, app_slug: str) -> bool:
         deadline = time.monotonic() + _IN_FLIGHT_WAIT_SECONDS
         while not pods and time.monotonic() < deadline:
             time.sleep(0.5)
-            pods = mgr.find_run_pods(team, app_slug)
+            # Bounded by what is left of the wait, so a slow cluster cannot
+            # hold this app's lock (and the operator's save) much longer.
+            pods = mgr.find_run_pods(
+                team, app_slug, timeout=max(deadline - time.monotonic(), 0.5)
+            )
         if not pods:
             logger.warning("%s is starting but its pod did not appear; not restarted", app)
             return False
@@ -95,7 +116,7 @@ def _restart_one(mgr, team: str, app_slug: str) -> bool:
     if not image:
         return True  # the run route starts one on the next request
     try:
-        mgr.create_run_pod(team=team, app_slug=app_slug, image=image)
+        mgr.create_run_pod(team=team, app_slug=app_slug, image=image, strict_credentials=True)
     except Exception:
         # The old pods are gone and the run route will start one on the next
         # request, but with the default image: say so rather than report success.

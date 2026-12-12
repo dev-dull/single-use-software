@@ -165,9 +165,16 @@ async def _render_list(request: Request, *, error: str = "", notice: str = "",
             "error": error,
             "notice": notice,
             "form": form,
+            "pending": _pending_restarts(),
         },
         status_code=status_code,
     )
+
+
+def _pending_restarts() -> list[str]:
+    from ..credential_restart import pending_restarts
+
+    return pending_restarts()
 
 
 @router.get("", response_class=HTMLResponse)
@@ -178,6 +185,18 @@ async def credentials_page(request: Request, saved: str = "") -> HTMLResponse:
         "deleted": "Credential deleted.",
     }
     return await _render_list(request, notice=notices.get(saved, ""))
+
+
+@router.post("/restart-pending", response_model=None)
+async def credentials_restart_pending(request: Request):
+    """Try again to restart the apps whose restart failed earlier."""
+    apps = _pending_restarts()
+    failed = await _restart_apps(apps)
+    if failed:
+        return await _render_list(
+            request, error="Still could not restart: " + ", ".join(failed) + ".", status_code=502)
+    return await _render_list(request, notice="Restarted: " + ", ".join(apps) + "." if apps
+                              else "Nothing is waiting for a restart.")
 
 
 @router.post("", response_model=None)

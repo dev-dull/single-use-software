@@ -56,6 +56,15 @@ MAX_VALUE_BYTES = 64 * 1024
 MAX_TOTAL_BYTES = 768 * 1024
 
 
+# Deleting the index would hide every credential and its bindings while the
+# Secrets stay behind, so never suggest that.
+_DAMAGED_INDEX = (
+    f"The credential index (the {INDEX_CONFIGMAP} ConfigMap) is damaged. Repair its "
+    "index.json or restore it from a backup. Do not delete it: the credentials "
+    "and their app lists are recorded there."
+)
+
+
 class CredentialError(Exception):
     """A problem to show to the operator. The message never contains a value."""
 
@@ -65,6 +74,11 @@ class CredentialError(Exception):
         # Apps whose pods must still be restarted although the operation
         # failed part-way (for example the values changed but the index did not).
         self.affected = list(affected or [])
+
+
+def _uid_of(secret: Any) -> str:
+    """The cluster's own id for a Secret object ("" if it gave none)."""
+    return str(getattr(getattr(secret, "metadata", None), "uid", None) or "")
 
 
 def _new_id() -> str:
@@ -165,18 +179,12 @@ class CredentialStore:
             index = json.loads((cm.data or {}).get(INDEX_KEY) or "{}")
         except ValueError:
             logger.error("Credential index %s is not valid JSON", INDEX_CONFIGMAP)
-            raise CredentialError(
-                "The credential index is damaged. Fix or delete the "
-                f"{INDEX_CONFIGMAP} ConfigMap.", status=500,
-            )
+            raise CredentialError(_DAMAGED_INDEX, status=500)
         if not isinstance(index, dict) or not all(isinstance(v, dict) for v in index.values()):
             # Treating this as empty would let the next save overwrite it and
             # orphan every credential.
             logger.error("Credential index %s does not have the expected shape", INDEX_CONFIGMAP)
-            raise CredentialError(
-                "The credential index is damaged. Fix or delete the "
-                f"{INDEX_CONFIGMAP} ConfigMap.", status=500,
-            )
+            raise CredentialError(_DAMAGED_INDEX, status=500)
         return index, cm
 
     def _change_index(self, change) -> dict[str, dict]:
@@ -343,7 +351,7 @@ class CredentialStore:
         if name in index:
             raise CredentialError(f"A credential named “{name}” already exists.", status=409)
         try:
-            self._core.create_namespaced_secret(
+            created = self._core.create_namespaced_secret(
                 self._namespace,
                 client.V1Secret(
                     metadata=client.V1ObjectMeta(
@@ -365,6 +373,7 @@ class CredentialStore:
         def add(idx: dict) -> None:
             idx[name] = {
                 "id": _new_id(),
+                "secret_uid": _uid_of(created),
                 "display_name": display_name,
                 "description": description.strip(),
                 "apps": apps,
@@ -422,6 +431,10 @@ class CredentialStore:
                     "This credential's Secret is missing from the cluster. "
                     "Delete the credential and add it again.", status=409,
                 )
+            # The Secret must be the one this index entry was made for, not a
+            # later one under the same name. The replace below also carries
+            # the version it was read at, so a swap after this check fails too.
+            self._check_same_secret(index[name], secret)
             data = dict(secret.data or {})
             for key in remove_keys:
                 data.pop(key, None)
@@ -436,7 +449,15 @@ class CredentialStore:
             self._check_total([len(k) + len(v) * 3 // 4 for k, v in data.items()])
             secret.data = data
             secret.string_data = None
-            self._core.replace_namespaced_secret(name, self._namespace, secret)
+            try:
+                self._core.replace_namespaced_secret(name, self._namespace, secret)
+            except ApiException as exc:
+                if exc.status in (404, 409):
+                    raise CredentialError(
+                        "This credential changed while you were saving it. "
+                        "Nothing was changed; open it again.", status=409,
+                    ) from exc
+                raise
 
         # The bindings this save actually replaces. Someone else may have
         # changed them since the form was opened, so they are taken from the
@@ -491,9 +512,21 @@ class CredentialStore:
         self._check_same(index[name], expected_id)
         self._check_name(name)
         seen_apps = list(index[name].get("apps") or [])
+        uid = index[name].get("secret_uid") or None
         try:
-            self._core.delete_namespaced_secret(name, self._namespace)
+            # With the uid as a precondition the cluster refuses to delete a
+            # different Secret that has taken this name since.
+            self._core.delete_namespaced_secret(
+                name, self._namespace,
+                body=client.V1DeleteOptions(
+                    preconditions=client.V1Preconditions(uid=uid)) if uid else None,
+            )
         except ApiException as exc:
+            if exc.status == 409:
+                raise CredentialError(
+                    "This credential was replaced by another with the same name. "
+                    "Nothing was deleted.", status=409,
+                ) from exc
             if exc.status != 404:
                 raise
         removed: dict[str, list[str]] = {}
@@ -519,6 +552,15 @@ class CredentialStore:
                 affected=self._bound_now(name, also=seen_apps),
             ) from exc
         return sorted(set(seen_apps) | set(removed.get("apps", [])))
+
+    @staticmethod
+    def _check_same_secret(entry: dict, secret: Any) -> None:
+        recorded = entry.get("secret_uid") or ""
+        if recorded and _uid_of(secret) and recorded != _uid_of(secret):
+            raise CredentialError(
+                "This credential was deleted and replaced by another with the same "
+                "name. Nothing was changed; open it again.", status=409,
+            )
 
     @staticmethod
     def _check_same(entry: dict, expected_id: str | None, affected: list[str] | None = None) -> None:
@@ -581,7 +623,8 @@ class CredentialStore:
                             description = _b64url_decode(key[len(LEGACY_DESCRIPTION_PREFIX):])
                     except Exception:
                         pass
-                found[name] = {"id": _new_id(), "display_name": display,
+                found[name] = {"id": _new_id(), "secret_uid": _uid_of(secret),
+                               "display_name": display,
                                "description": description, "apps": []}
             if found:
                 self._change_index(
@@ -595,18 +638,24 @@ class CredentialStore:
             logger.warning("Could not import credentials from %s", LEGACY_INDEX_SECRET, exc_info=True)
 
 
-def env_for_app(team: str, app_slug: str, core: Any = None, namespace: str | None = None) -> list:
+def env_for_app(team: str, app_slug: str, core: Any = None, namespace: str | None = None,
+                strict: bool = False) -> list:
     """Environment entries that give ``team/app`` the credentials bound to it.
 
     One ``secretKeyRef`` entry per key, so the kubelet reads the value and the
     landing app never does. ``SUS_CREDENTIAL_KEYS`` lists the names (not the
     values) so the assistant in a build pod can see what is available.
 
-    Never raises: an app must still start if credentials can't be looked up.
+    Normally never raises: an app must still start if credentials can't be
+    looked up. With *strict* (a restart made because credentials changed) a
+    failed lookup is raised instead, so a working pod is not swapped for one
+    with nothing.
     """
     try:
         bound = CredentialStore(core=core, namespace=namespace).for_app(team, app_slug)
     except Exception:
+        if strict:
+            raise
         logger.warning(
             "Could not look up credentials for %s/%s; starting it without any",
             team, app_slug, exc_info=True,

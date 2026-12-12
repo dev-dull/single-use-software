@@ -21,7 +21,12 @@ class FakeCore:
 
     # -- helpers for tests ------------------------------------------------
     def add_secret(self, name, **values):
-        self.secrets[name] = {"data": {k: _b64(v) for k, v in values.items()}, "labels": {}}
+        self.secrets[name] = {"data": {k: _b64(v) for k, v in values.items()},
+                              "labels": {}, "uid": self._next_uid()}
+
+    def _next_uid(self):
+        self._uids = getattr(self, "_uids", 0) + 1
+        return f"uid-{self._uids}"
 
     def value(self, name, key):
         return base64.b64decode(self.secrets[name]["data"][key]).decode()
@@ -33,7 +38,8 @@ class FakeCore:
             raise ApiException(status=404)
         stored = self.secrets[name]
         return SimpleNamespace(
-            metadata=SimpleNamespace(name=name, creation_timestamp=None, labels=dict(stored["labels"])),
+            metadata=SimpleNamespace(name=name, creation_timestamp=None,
+                                     labels=dict(stored["labels"]), uid=stored["uid"]),
             data=dict(stored["data"]), string_data=None,
         )
 
@@ -46,7 +52,9 @@ class FakeCore:
         self.secrets[body.metadata.name] = {
             "data": {k: _b64(v) for k, v in (body.string_data or {}).items()},
             "labels": dict(body.metadata.labels or {}),
+            "uid": self._next_uid(),
         }
+        return self.read_namespaced_secret(body.metadata.name, namespace)
 
     def replace_namespaced_secret(self, name, namespace, body):
         self.calls.append(("replace_secret", name))
@@ -54,14 +62,19 @@ class FakeCore:
             raise self.fail_secret_write
         if name not in self.secrets:
             raise ApiException(status=404)
+        if getattr(body.metadata, "uid", None) not in (None, self.secrets[name]["uid"]):
+            raise ApiException(status=409)   # as the real API does for a stale object
         data = dict(body.data or {})
         data.update({k: _b64(v) for k, v in (body.string_data or {}).items()})
         self.secrets[name]["data"] = data
 
-    def delete_namespaced_secret(self, name, namespace):
+    def delete_namespaced_secret(self, name, namespace, body=None):
         self.calls.append(("delete_secret", name))
         if name not in self.secrets:
             raise ApiException(status=404)
+        wanted = getattr(getattr(body, "preconditions", None), "uid", None)
+        if wanted and wanted != self.secrets[name]["uid"]:
+            raise ApiException(status=409)
         del self.secrets[name]
 
     def list_namespaced_secret(self, *_args, **_kwargs):

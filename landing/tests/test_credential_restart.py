@@ -13,8 +13,10 @@ class _Mgr:
         self.finds = 0
         self.deleted, self.created = [], []
         self.fail_delete, self.fail_create = fail_delete, fail_create
+        self.timeouts, self.strict = [], []
 
-    def find_run_pods(self, team, app_slug):
+    def find_run_pods(self, team, app_slug, timeout=None):
+        self.timeouts.append(timeout)
         self.finds += 1
         if self.appear_after is not None and self.finds > self.appear_after:
             return [{"name": "run-late", "image": "img:late"}]
@@ -25,7 +27,8 @@ class _Mgr:
             raise RuntimeError("forbidden")
         self.deleted.append(name)
 
-    def create_run_pod(self, team, app_slug, image):
+    def create_run_pod(self, team, app_slug, image, strict_credentials=False):
+        self.strict.append(strict_credentials)
         if self.fail_create:
             raise RuntimeError("quota")
         self.created.append((team, app_slug, image))
@@ -115,7 +118,7 @@ def test_restarts_of_one_app_do_not_overlap(use):
     inside = {"now": 0, "max": 0}
 
     class _Slow(_Mgr):
-        def find_run_pods(self, team, app_slug):
+        def find_run_pods(self, team, app_slug, timeout=None):
             inside["now"] += 1
             inside["max"] = max(inside["max"], inside["now"])
             __import__("time").sleep(0.05)
@@ -148,3 +151,23 @@ def test_unreachable_cluster_reports_every_app(monkeypatch):
 
     monkeypatch.setattr(run_pods_mod, "RunPodManager", boom)
     assert restart.restart_run_pods(["a/one", "a/two"]) == ["a/one", "a/two"]
+
+
+def test_replacement_is_created_strictly_and_in_flight_lookups_are_bounded(use):
+    mgr = use(_Mgr({("a", "one"): [{"name": "run-1", "image": "i"}]}))
+    restart.restart_run_pods(["a/one"])
+    assert mgr.strict == [True]        # never swap a working pod for one without credentials
+
+    run_pods_mod.mark_created("a", "two")
+    waiting = use(_Mgr(appear_after=2))
+    restart.restart_run_pods(["a/two"])
+    assert waiting.timeouts[0] is None and all(0 < t <= 1.2 for t in waiting.timeouts[1:])
+
+
+def test_failed_restarts_are_remembered_until_one_succeeds(use):
+    use(_Mgr({("a", "one"): [{"name": "run-1", "image": "i"}]}, fail_delete=True))
+    restart.restart_run_pods(["a/one"])
+    assert restart.pending_restarts() == ["a/one"]
+    use(_Mgr({("a", "one"): [{"name": "run-1", "image": "i"}]}))
+    assert restart.restart_run_pods(restart.pending_restarts()) == []
+    assert restart.pending_restarts() == []

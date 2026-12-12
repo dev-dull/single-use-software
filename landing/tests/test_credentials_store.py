@@ -35,6 +35,7 @@ def test_create_stores_a_secret_and_an_index_entry(store, core):
     assert core.secrets[name]["labels"] == {"sus.dev/credential": "true"}
     entry = _index(core)[name]
     assert len(entry.pop("id")) == 16
+    assert entry.pop("secret_uid") == core.secrets[name]["uid"]
     assert entry == {
         "display_name": "Sales Database", "description": "prod", "apps": ["sales/dashboard"]}
 
@@ -106,7 +107,7 @@ def test_update_keeps_untouched_values_and_applies_changes(store, core):
     assert core.value("thing", "ADDED") == "x"
     assert "DROP" not in core.secrets["thing"]["data"]
     entry = _index(core)["thing"]
-    entry.pop("id")
+    entry.pop("id"); entry.pop("secret_uid")
     assert entry == {"display_name": "Thing 2", "description": "desc", "apps": ["a/one", "b/two"]}
     assert affected == ["a/one", "b/two"]
 
@@ -410,3 +411,38 @@ def test_key_names_have_a_length_limit_and_entrypoint_names_are_reserved():
     assert key_problem("K" * 253) is None
     assert key_problem("DISABLE_AUTOUPDATER")
     assert injectable_keys(["DISABLE_AUTOUPDATER", "OK"]) == (["OK"], ["DISABLE_AUTOUPDATER"])
+
+
+def test_values_are_not_written_into_a_different_secret_with_the_same_name(store, core):
+    store.create("Thing", "", {"A_KEY": "first"}, [])
+    # The Secret is deleted and another made under the same name behind the page's back.
+    del core.secrets["thing"]
+    core.add_secret("thing", A_KEY="someone-elses")
+    with pytest.raises(CredentialError) as exc:
+        store.update("thing", "Thing", "", {"A_KEY": "mine"}, [], [])
+    assert exc.value.status == 409 and core.value("thing", "A_KEY") == "someone-elses"
+
+
+def test_delete_refuses_to_remove_a_different_secret_with_the_same_name(store, core):
+    store.create("Thing", "", {"A_KEY": "first"}, [])
+    del core.secrets["thing"]
+    core.add_secret("thing", A_KEY="someone-elses")
+    with pytest.raises(CredentialError) as exc:
+        store.delete("thing")
+    assert exc.value.status == 409 and core.value("thing", "A_KEY") == "someone-elses"
+
+
+def test_damaged_index_message_does_not_suggest_deleting_it(store, core):
+    core.configmaps[INDEX_CONFIGMAP] = {"version": 1, "data": {"index.json": "[]"}}
+    with pytest.raises(CredentialError) as exc:
+        store.list()
+    assert "Do not delete it" in str(exc.value) and "restore" in str(exc.value)
+
+
+def test_strict_lookup_raises_instead_of_starting_without_credentials(core):
+    class Broken(FakeCore):
+        def read_namespaced_config_map(self, *_a):
+            raise ApiException(status=500)
+
+    with pytest.raises(ApiException):
+        env_for_app("a", "b", core=Broken(), namespace="ns", strict=True)

@@ -112,7 +112,7 @@ def test_pod_stuck_in_deletion_stops_blocking_a_replacement():
 def test_create_run_pod_marks_the_app_as_recently_created(monkeypatch):
     run_pods_mod._recent_creates.clear()
     mgr = _manager([])
-    monkeypatch.setattr(mgr, "_pod_manifest", lambda name, *a: SimpleNamespace(
+    monkeypatch.setattr(mgr, "_pod_manifest", lambda name, *a, **k: SimpleNamespace(
         metadata=SimpleNamespace(name=name)))
     assert not run_pods_mod.recently_created("team", "app")
     mgr.create_run_pod("team", "app", "image")
