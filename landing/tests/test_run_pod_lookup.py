@@ -1,6 +1,9 @@
 """Run route: the live run pod wins over the address stored at publish (#150),
 and a finished pod is replaced instead of waited on (#146)."""
 
+import asyncio
+import threading
+
 import app.repo_sync as repo_sync
 import app.routes.run as run_mod
 import pytest
@@ -183,3 +186,60 @@ def test_failed_create_can_be_retried(harness):
     assert client.get("/run/team/app/proxy/").status_code == 503
     assert "Starting" in client.get("/run/team/app/proxy/").text
     assert len(pods.created) == 2
+
+
+def test_stored_ip_is_not_used_while_a_run_pod_is_starting(harness):
+    setup, live, calls, client = harness
+    live.add("10.0.0.1")  # the stored address answers, but is no longer ours
+    pods = _RunPods(_pod(None))
+    setup(_Store("10.0.0.1"), pods)
+    r = client.get("/run/team/app/proxy/")
+    assert "Starting" in r.text
+    assert calls == [] and pods.created == []
+
+
+def test_post_is_not_replayed_after_a_502(harness):
+    setup, live, calls, client = harness
+    live.add("10.0.0.2")
+    pods = _RunPods(_pod("10.0.0.2"))
+    setup(_Store(), pods)
+    assert client.get("/run/team/app/proxy/").status_code == 200
+
+    live.clear(); live.add("10.0.0.3")
+    pods.answers = [_pod("10.0.0.3")]
+    calls.clear()
+    client.post("/run/team/app/proxy/increment")
+    assert calls == ["10.0.0.2"]  # not sent again to the new pod
+    # The fresh lookup still happened, so the next request reaches the new pod.
+    assert client.post("/run/team/app/proxy/increment").text == "APP@10.0.0.3"
+
+
+def test_overlapping_requests_create_only_one_pod(harness):
+    setup, live, calls, client = harness
+    both_looking = threading.Barrier(2, timeout=5)
+
+    class _SlowFind(_RunPods):
+        def find_run_pod(self, _team, _app):
+            self.finds += 1
+            if self.gate:
+                both_looking.wait()  # hold until both requests are mid-lookup
+            return None
+
+    pods = _SlowFind()
+    pods.gate = False
+    setup(_Store(), pods)
+    run_mod._run_pod_ips[("team", "app")] = (__import__("time").monotonic(), False, None)
+    pods.gate = True
+
+    import httpx
+
+    async def burst():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            return await asyncio.gather(
+                c.get("/run/team/app/proxy/"), c.get("/run/team/app/proxy/")
+            )
+
+    responses = asyncio.run(burst())
+    assert all("Starting" in r.text for r in responses)
+    assert len(pods.created) == 1

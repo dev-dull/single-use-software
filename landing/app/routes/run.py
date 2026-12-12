@@ -54,32 +54,43 @@ def _get_published_store() -> PublishedAppStore:
 # remembered more briefly, so a pod that has just started is picked up quickly.
 _RUN_POD_IP_TTL_SECONDS = 10.0
 _RUN_POD_MISS_TTL_SECONDS = 3.0
-_run_pod_ips: dict[tuple[str, str], tuple[float, str | None]] = {}
+# (looked up at, a run pod exists, its IP if it has one yet)
+_run_pod_ips: dict[tuple[str, str], tuple[float, bool, str | None]] = {}
 
 # When a run pod was last auto-created for an app. A new pod takes a moment to
 # show up in a lookup, so without this a burst of requests could each create one.
 _RUN_POD_CREATE_COOLDOWN_SECONDS = 30.0
+
+# Methods the proxy may send a second time after a 502.
+_RETRY_METHODS = frozenset({"GET", "HEAD"})
 _run_pod_created: dict[tuple[str, str], float] = {}
 
 
-async def _run_pod_ip(team: str, app_slug: str, *, fresh: bool = False) -> str | None:
-    """The IP of the app's live run pod, found by its labels, or None."""
+async def _run_pod_lookup(
+    team: str, app_slug: str, *, fresh: bool = False
+) -> tuple[bool | None, str | None]:
+    """Find the app's live run pod by its labels: ``(exists, ip)``.
+
+    *exists* is None when the lookup itself failed. A pod that is still
+    starting exists but has no IP yet.
+    """
     key = (team, app_slug)
     if not fresh:
         hit = _run_pod_ips.get(key)
         if hit:
-            ttl = _RUN_POD_IP_TTL_SECONDS if hit[1] else _RUN_POD_MISS_TTL_SECONDS
+            ttl = _RUN_POD_IP_TTL_SECONDS if hit[2] else _RUN_POD_MISS_TTL_SECONDS
             if time.monotonic() - hit[0] < ttl:
-                return hit[1]
+                return hit[1], hit[2]
     try:
         pod_info = await asyncio.to_thread(_get_run_pod_mgr().find_run_pod, team, app_slug)
     except Exception:
         logger.exception("Failed to look up run pod for %s/%s", team, app_slug)
         _run_pod_ips.pop(key, None)
-        return None
+        return None, None
+    exists = pod_info is not None
     pod_ip = pod_info.get("pod_ip") if pod_info else None
-    _run_pod_ips[key] = (time.monotonic(), pod_ip)
-    return pod_ip
+    _run_pod_ips[key] = (time.monotonic(), exists, pod_ip)
+    return exists, pod_ip
 
 
 def _published_pod_ip(team: str, app_slug: str) -> str | None:
@@ -186,21 +197,25 @@ async def run_proxy(
     Returns 503 if no serving endpoint is available.
     """
     # 1. The app's live run pod.
-    pod_ip = await _run_pod_ip(team, app_slug)
+    pod_exists, pod_ip = await _run_pod_lookup(team, app_slug)
 
-    # 2. Fall back to the address recorded at publish time.
-    if not pod_ip:
+    # 2. Fall back to the address recorded at publish time, but not while a
+    # run pod exists and is still starting: by then the stored address names
+    # a pod that is gone, and its IP may belong to someone else's pod.
+    if not pod_ip and not pod_exists:
         pod_ip = _published_pod_ip(team, app_slug)
 
     # Try proxying to the pod. A 502 means nothing answered at that address.
     # The pod may have been replaced since the address was looked up, so ask
-    # Kubernetes again and retry once before falling through to static files.
+    # Kubernetes again before falling through to static files.
     if pod_ip:
         resp = await _proxy_to_pod(request, pod_ip, path, identity)
         if resp is None:
             logger.warning("No answer from pod_ip %s for %s/%s", pod_ip, team, app_slug)
-            fresh_ip = await _run_pod_ip(team, app_slug, fresh=True)
-            if fresh_ip and fresh_ip != pod_ip:
+            _, fresh_ip = await _run_pod_lookup(team, app_slug, fresh=True)
+            # Only repeat a request that is safe to send twice: the app may
+            # have acted on the first one before the 502.
+            if fresh_ip and fresh_ip != pod_ip and request.method in _RETRY_METHODS:
                 resp = await _proxy_to_pod(request, fresh_ip, path, identity)
         if resp is not None:
             return resp
@@ -222,15 +237,12 @@ async def run_proxy(
             if build_image:
                 # Check if a pod for this app is already pending/starting.
                 key = (team, app_slug)
-                last_created = _run_pod_created.get(key)
-                just_created = (
-                    last_created is not None
-                    and time.monotonic() - last_created < _RUN_POD_CREATE_COOLDOWN_SECONDS
-                )
-                existing = just_created or await asyncio.to_thread(
+                existing = _recently_created(key) or await asyncio.to_thread(
                     mgr.find_run_pod, team, app_slug
                 )
-                if not existing:
+                # Checked again with no await before the reservation below:
+                # another request may have started a pod during the lookup.
+                if not existing and not _recently_created(key):
                     logger.info("Auto-creating run pod for %s/%s", team, app_slug)
                     # Set before the call: other requests run while it is in flight.
                     _run_pod_created[key] = time.monotonic()
@@ -252,6 +264,12 @@ async def run_proxy(
         content="This app hasn't been published yet. Build it first!",
         status_code=503,
     )
+
+
+def _recently_created(key: tuple[str, str]) -> bool:
+    """True if a run pod was auto-created for this app moments ago."""
+    last = _run_pod_created.get(key)
+    return last is not None and time.monotonic() - last < _RUN_POD_CREATE_COOLDOWN_SECONDS
 
 
 async def _proxy_to_pod(
