@@ -196,6 +196,11 @@ async def run_proxy(
     stale as soon as the pod it names is replaced (#150).
     Returns 503 if no serving endpoint is available.
     """
+    # Names that can't belong to an app stop here: they come straight from the
+    # URL and would otherwise become cache keys and label-selector text.
+    if not (_NAME_RE.fullmatch(team) and _NAME_RE.fullmatch(app_slug)):
+        return _not_published()
+
     # 1. The app's live run pod.
     pod_exists, pod_ip = await _run_pod_lookup(team, app_slug)
 
@@ -260,6 +265,10 @@ async def run_proxy(
         except Exception:
             logger.exception("Failed to auto-create run pod for %s/%s", team, app_slug)
 
+    return _not_published()
+
+
+def _not_published() -> Response:
     return Response(
         content="This app hasn't been published yet. Build it first!",
         status_code=503,

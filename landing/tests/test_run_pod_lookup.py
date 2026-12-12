@@ -243,3 +243,13 @@ def test_overlapping_requests_create_only_one_pod(harness):
     responses = asyncio.run(burst())
     assert all("Starting" in r.text for r in responses)
     assert len(pods.created) == 1
+
+
+def test_unusable_names_never_reach_the_lookup_or_its_cache(harness):
+    setup, live, calls, client = harness
+    live.add("10.0.0.1")
+    pods = _RunPods(_pod("10.0.0.1"))
+    setup(_Store("10.0.0.1"), pods)
+    for url in ("/run/a,b/app/proxy/", "/run/team/x%20in%20(y)/proxy/", "/run/.git/app/proxy/"):
+        assert client.get(url).status_code == 503
+    assert pods.finds == 0 and calls == [] and run_mod._run_pod_ips == {}
