@@ -218,7 +218,7 @@ This is the only approach that satisfies all of SUS's constraints at once:
 
 The identity provider is configured via a single setting in the SUS config file, making it easy to swap without changing application code. Providers:
 
-* **Trusted-header (recommended)** — read `Remote-User` / `Remote-Email` (or `X-Forwarded-User` / `X-Forwarded-Email`) from the forward-auth proxy. See the hardening rules below before trusting these.
+* **Trusted-header (recommended)** — read `Remote-User` / `Remote-Email` (or, with `header_style: forwarded`, `X-Forwarded-User` / `X-Forwarded-Email`) from the forward-auth proxy. One family is read, never a mix, so a header the proxy does not overwrite cannot supply a user or a group. See the hardening rules below before trusting these.
 * **Local user database** — username/password stored in SQLite, session cookies. The no-proxy fallback for a single operator who wants named login without running an auth stack.
 * **OIDC / OAuth2** — delegate to a self-hosted IdP (Keycloak, Authentik, Pocket ID, Dex). Heavier; use when an IdP already exists.
 
