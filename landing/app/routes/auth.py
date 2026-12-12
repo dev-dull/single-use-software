@@ -112,7 +112,9 @@ async def register(request: Request) -> JSONResponse:
 
     # Groups decide who is an operator, so a new account only gets the groups
     # asked for when an operator is the one creating it. Anyone else,
-    # including someone registering themselves, gets the default group.
+    # including someone registering themselves, gets no memberships at all
+    # (shown as the stand-in "default", which never makes an operator).
+    # The first operator is created with ``python -m app.create_user``.
     from ..deps import get_operator_groups, is_operator
 
     caller = await provider.resolve(request)
@@ -120,7 +122,7 @@ async def register(request: Request) -> JSONResponse:
     if requested and is_operator(caller, get_operator_groups()):
         groups = [str(g) for g in requested]
     else:
-        groups = ["default"]
+        groups = []
 
     if not username or not password:
         return JSONResponse(

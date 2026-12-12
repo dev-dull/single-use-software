@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from starlette.requests import Request
 
@@ -296,10 +296,17 @@ class LocalDatabaseProvider(IdentityProvider):
                 id="guest", display_name="Guest", groups=["guest"]
             )
 
+        return self._identity(row["id"], row["display_name"], json.loads(row["groups"]))
+
+    @staticmethod
+    def _identity(user_id: Any, display_name: str, stored_groups: list[str]) -> UserIdentity:
+        """An account with no stored groups gets the stand-in "default", which
+        gives ordinary app access but never counts as operator membership."""
         return UserIdentity(
-            id=str(row["id"]),
-            display_name=row["display_name"],
-            groups=json.loads(row["groups"]),
+            id=str(user_id),
+            display_name=display_name,
+            groups=list(stored_groups) or ["default"],
+            groups_asserted=bool(stored_groups),
         )
 
     def create_user(
@@ -309,7 +316,8 @@ class LocalDatabaseProvider(IdentityProvider):
         display_name: str,
         groups: list[str] | None = None,
     ) -> UserIdentity:
-        groups = groups or ["default"]
+        # No groups means no memberships: see ``_identity``.
+        groups = [g for g in (groups or []) if g]
         password_hash = self._hash_password(password)
         with self._connect() as conn:
             cursor = conn.execute(
@@ -318,9 +326,7 @@ class LocalDatabaseProvider(IdentityProvider):
                 (username, password_hash, display_name, json.dumps(groups)),
             )
             user_id = cursor.lastrowid
-        return UserIdentity(
-            id=str(user_id), display_name=display_name, groups=groups
-        )
+        return self._identity(user_id, display_name, groups)
 
     def authenticate(self, username: str, password: str) -> str | None:
         with self._connect() as conn:
