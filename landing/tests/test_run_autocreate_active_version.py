@@ -6,6 +6,7 @@ back on the latest code while the version tracker still reported the rolled-back
 version as active.
 """
 
+from pathlib import Path
 import logging
 
 import app.repo_sync as repo_sync
@@ -147,3 +148,12 @@ def test_pod_manifest_without_a_commit_leaves_it_unset():
 
     assert "GIT_COMMIT" not in env
     assert "sus.dev/commit" not in (pod.metadata.labels or {})
+
+
+def test_entrypoint_fallback_fetches_every_branch_before_checkout():
+    """A commit published from a non-default branch must be reachable too."""
+    script = (
+        Path(__file__).resolve().parents[2] / "build-pod" / "run-entrypoint.sh"
+    ).read_text()
+    assert "fetch --unshallow origin" in script
+    assert '"+refs/heads/*:refs/remotes/origin/*"' in script

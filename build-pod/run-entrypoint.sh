@@ -47,9 +47,11 @@ if [ -n "${GIT_COMMIT:-}" ]; then
         exit 1
     fi
     if ! git -C "$APP_ROOT" fetch --depth 1 origin "$GIT_COMMIT" 2>/dev/null; then
-        # Some servers refuse a fetch by sha, and a plain fetch leaves a shallow
-        # clone shallow; unshallow so an older commit can be checked out.
-        git -C "$APP_ROOT" fetch --unshallow origin
+        # Some servers refuse a fetch by sha, and the shallow clone tracks only
+        # the default branch; unshallow every branch so a commit from another
+        # branch can be checked out too.
+        git -C "$APP_ROOT" fetch --unshallow origin \
+            "+refs/heads/*:refs/remotes/origin/*"
     fi
     git -C "$APP_ROOT" checkout --detach "$GIT_COMMIT"
     echo "Serving commit $GIT_COMMIT"
