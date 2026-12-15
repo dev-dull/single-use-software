@@ -6,6 +6,8 @@ back on the latest code while the version tracker still reported the rolled-back
 version as active.
 """
 
+import logging
+
 import app.repo_sync as repo_sync
 import app.routes.run as run_mod
 import app.run_pods as run_pods_mod
@@ -23,7 +25,7 @@ _ACTIVE = {
     "team": "team",
     "app_slug": "app",
     "version": 4,
-    "commit_hash": "0ldc0mm1t" + "0" * 30,
+    "commit_hash": "a1b2c3d4" + "0" * 32,
     "image_tag": "build-pod:build-team-app-1",
     "is_active": 1,
 }
@@ -87,6 +89,30 @@ def test_auto_created_pod_keeps_the_platform_build_image(recorder_client):
     client.get("/run/team/app/proxy/anything")
 
     assert recorder.created[0]["image"] == "sus-build:latest"
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    ["unknown", "--upload-pack=touch /tmp/x", "not-a-commit", "abc123", "A" * 40],
+)
+def test_auto_created_pod_ignores_an_invalid_commit_hash(
+    recorder_client, monkeypatch, caplog, bad_hash
+):
+    client, recorder = recorder_client
+
+    class _BadTracker:
+        def get_active_version(self, team, app_slug):
+            return {**_ACTIVE, "commit_hash": bad_hash}
+
+    monkeypatch.setattr(run_mod, "_get_version_tracker", lambda: _BadTracker())
+
+    with caplog.at_level(logging.WARNING, logger=run_mod.__name__):
+        client.get("/run/team/app/proxy/anything")
+
+    assert len(recorder.created) == 1
+    assert recorder.created[0]["commit"] is None
+    assert recorder.created[0]["image"] == "sus-build:latest"
+    assert "Ignoring invalid active-version commit" in caplog.text
 
 
 def test_pod_manifest_passes_the_commit_to_the_entrypoint():

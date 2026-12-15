@@ -40,9 +40,16 @@ git clone --depth 1 "$REPO_URL" "$APP_ROOT"
 # Serve the app's active version (#152). A run pod that only follows the default
 # branch would undo a rollback as soon as the pod is replaced.
 if [ -n "${GIT_COMMIT:-}" ]; then
+    # Only a hex commit hash is allowed: it goes on a git command line and into
+    # the pod label, so a value starting with '-' or a placeholder must fail.
+    if ! [[ "$GIT_COMMIT" =~ ^[0-9a-f]{7,40}$ ]]; then
+        echo "ERROR: GIT_COMMIT is not a commit hash: $GIT_COMMIT" >&2
+        exit 1
+    fi
     if ! git -C "$APP_ROOT" fetch --depth 1 origin "$GIT_COMMIT" 2>/dev/null; then
-        # Some servers refuse a fetch by sha; take the full history instead.
-        git -C "$APP_ROOT" fetch origin
+        # Some servers refuse a fetch by sha, and a plain fetch leaves a shallow
+        # clone shallow; unshallow so an older commit can be checked out.
+        git -C "$APP_ROOT" fetch --unshallow origin
     fi
     git -C "$APP_ROOT" checkout --detach "$GIT_COMMIT"
     echo "Serving commit $GIT_COMMIT"

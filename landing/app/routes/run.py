@@ -23,6 +23,9 @@ from ..versions import VersionTracker
 
 logger = logging.getLogger(__name__)
 
+# A commit hash recorded by publish: git may store a short (7+) or full hash.
+_COMMIT_HASH_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
 router = APIRouter(prefix="/run")
 
 _templates_dir = Path(__file__).resolve().parent.parent / "templates"
@@ -312,7 +315,16 @@ async def run_proxy(
                     commit = None
                     try:
                         active = _get_version_tracker().get_active_version(team, app_slug)
-                        commit = (active or {}).get("commit_hash") or None
+                        candidate = (active or {}).get("commit_hash")
+                        if isinstance(candidate, str) and _COMMIT_HASH_RE.fullmatch(candidate):
+                            commit = candidate
+                        elif candidate:
+                            logger.warning(
+                                "Ignoring invalid active-version commit %r for %s/%s; using the default branch",
+                                candidate,
+                                team,
+                                app_slug,
+                            )
                     except Exception:
                         logger.exception("Failed to read the active version of %s/%s", team, app_slug)
                     logger.info("Auto-creating run pod for %s/%s at %s", team, app_slug, commit or "default branch")
